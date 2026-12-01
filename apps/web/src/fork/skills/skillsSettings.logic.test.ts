@@ -48,7 +48,7 @@ describe("groupOtherSkills", () => {
           ],
           "Codex Work",
         ),
-        provider("cursor", "cursor", [skill("review", "/home/a/.claude/skills/review/")]),
+        provider("opencode", "opencode", [skill("review", "/home/a/.claude/skills/review/")]),
       ],
       managed,
     );
@@ -73,7 +73,7 @@ describe("groupOtherSkills", () => {
         description: null,
         bundled: false,
         locations: [
-          { path: "/home/a/.claude/skills/review", providers: ["Claude", "Cursor"] },
+          { path: "/home/a/.claude/skills/review", providers: ["Claude", "OpenCode"] },
           { path: "/home/a/.codex/skills/review", providers: ["Codex Work"] },
         ],
       },
