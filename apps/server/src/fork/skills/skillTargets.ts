@@ -50,8 +50,12 @@ export const skillRoots = (
   return roots;
 };
 
-/** Where the combined global instructions go: Claude's CLAUDE.md and Codex's AGENTS.md. */
-export const instructionTargets = (dirs: HostSkillDirectories): ReadonlyArray<SkillRoot> => [
-  ...dirs.claudeDirs.map((dir) => ({ root: dirs.join(dir, "CLAUDE.md"), whenExists: dir })),
-  { root: dirs.join(dirs.codexHome, "AGENTS.md"), whenExists: dirs.codexHome },
-];
+/** Where the combined global instructions go: Claude's CLAUDE.md, Codex's AGENTS.md, and Antigravity's GEMINI.md. */
+export const instructionTargets = (dirs: HostSkillDirectories): ReadonlyArray<SkillRoot> => {
+  const gemini = dirs.join(dirs.home, ".gemini");
+  return [
+    ...dirs.claudeDirs.map((dir) => ({ root: dirs.join(dir, "CLAUDE.md"), whenExists: dir })),
+    { root: dirs.join(dirs.codexHome, "AGENTS.md"), whenExists: dirs.codexHome },
+    { root: dirs.join(gemini, "GEMINI.md"), whenExists: gemini },
+  ];
+};

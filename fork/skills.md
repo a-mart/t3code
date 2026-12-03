@@ -2,8 +2,8 @@
 
 One git repo, the fleet repo, holds the skills and global instructions every agent on every host
 should have. Each host's T3 server pulls it when it starts and every 15 minutes, then links each
-skill into the folders its providers read and writes the instructions into Claude's and Codex's
-global instruction files. Agents add skills to it with the `save_global_skill` tool.
+skill into the folders its providers read and writes the instructions into Claude's, Codex's, and
+Antigravity's global instruction files. Agents add skills to it with the `save_global_skill` tool.
 
 ## Set up
 
@@ -39,7 +39,7 @@ some: Grok and Cursor also read `~/.claude/skills`, and Cursor reads `~/.codex/s
 | What         | Where                                                                                                                                                                                                                                     |
 | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Skills       | Links in `~/.agents/skills` (Codex, Grok, Cursor, fx), each Claude config folder's `skills`, and `~/.gemini/config/skills` (Antigravity). The last two only when the Claude or `~/.gemini` folder exists. Directory junctions on Windows. |
-| Instructions | Each Claude config folder's `CLAUDE.md` and `$CODEX_HOME/AGENTS.md`. Other providers' instruction files aren't managed.                                                                                                                   |
+| Instructions | Each Claude config folder's `CLAUDE.md`, `$CODEX_HOME/AGENTS.md`, and `~/.gemini/GEMINI.md` (when each folder exists). Other providers' instruction files aren't managed.                                                                 |
 | T3's copy    | `~/.t3/userdata/fork/skills/`: the clone, the built-in `t3-skills` skill, settings, and the list of links and files T3 created.                                                                                                           |
 
 T3 changes and removes only what it created. A skill folder or instruction file already there is

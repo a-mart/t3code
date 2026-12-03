@@ -160,13 +160,16 @@ describe("ForkSkills reconcile", () => {
     Effect.gen(function* () {
       const { fs, path, home, write, input } = yield* setup;
       yield* fs.makeDirectory(path.join(home, ".codex"), { recursive: true });
+      yield* fs.makeDirectory(path.join(home, ".gemini"), { recursive: true });
       yield* write("library/instructions/AGENTS.md", "# Shared\n");
       yield* write("library/instructions/hosts/mac.md", "# Mac\n");
       yield* write("library/instructions/hosts/dev1.md", "# Dev1\n");
       yield* write("home/.codex/AGENTS.md", "   \n");
+      yield* write("home/.gemini/GEMINI.md", "");
       yield* write("home/.claude/CLAUDE.md", "# My own notes\n");
       const claudeFile = path.join(home, ".claude", "CLAUDE.md");
       const codexFile = path.join(home, ".codex", "AGENTS.md");
+      const geminiFile = path.join(home, ".gemini", "GEMINI.md");
 
       const first = yield* reconcile(input(EMPTY_OWNED));
       expect(first.instructions.content).toBe("# Shared\n\n# Mac\n");
@@ -175,6 +178,7 @@ describe("ForkSkills reconcile", () => {
         "instructions/hosts/mac.md",
       ]);
       expect(yield* fs.readFileString(codexFile)).toBe("# Shared\n\n# Mac\n");
+      expect(yield* fs.readFileString(geminiFile)).toBe("# Shared\n\n# Mac\n");
       expect(first.instructions.files).toContainEqual({
         path: claudeFile,
         status: "conflict",
@@ -190,6 +194,7 @@ describe("ForkSkills reconcile", () => {
       const second = yield* reconcile(input(adopted.owned));
       expect(yield* fs.readFileString(claudeFile)).toBe("# Shared v2\n\n# Mac\n");
       expect(yield* fs.readFileString(codexFile)).toBe("# Shared v2\n\n# Mac\n");
+      expect(yield* fs.readFileString(geminiFile)).toBe("# Shared v2\n\n# Mac\n");
 
       // A local edit to a file T3 wrote is never overwritten.
       yield* fs.writeFileString(codexFile, "# Edited here\n");
@@ -202,6 +207,7 @@ describe("ForkSkills reconcile", () => {
         conflict: { path: codexFile, reason: "changed" },
       });
       expect(yield* fs.readFileString(claudeFile)).toBe("# Shared v3\n\n# Mac\n");
+      expect(yield* fs.readFileString(geminiFile)).toBe("# Shared v3\n\n# Mac\n");
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 });
