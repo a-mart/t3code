@@ -1,19 +1,7 @@
 // @effect-diagnostics nodeBuiltinImport:off - container names hash their session and folder synchronously.
 /**
- * Runs `secure_bash` commands in Linux containers through a local Docker
- * engine, as Forge did on Windows, where nono can't run.
- *
- * Each session (a thread and the subagents it delegated to) gets one
- * long-lived container per workspace, so its home folder and installed tools
- * carry over from command to command. Values reach the container only inside
- * one command's stdin frame. A container is destroyed when the vault locks, a
- * value it received is revoked, it sits idle, or T3 stops; if T3 is killed, a
- * heartbeat it stops touching ends the container within seconds.
- *
- * The container mounts only the workspace (and a linked worktree's shared git
- * directory). It runs as an unprivileged user with every capability dropped,
- * a read-only root, and no Docker socket. Like nono, this guards against
- * careless commands, not hostile ones.
+ * Runs `secure_bash` commands in hardened Linux containers through Docker on Windows.
+ * Containers hold only the workspace, retire on lock/revocation/idle, and self-stop if T3 dies.
  */
 import type { ProjectId } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -137,6 +125,7 @@ export class DockerRunnerError extends Schema.TaggedError<DockerRunnerError>()(
 export interface ContainerHolder {
   readonly projectId: ProjectId;
   readonly itemIds: ReadonlySet<string>;
+  readonly accountIds?: ReadonlySet<string>;
   readonly usesVault: boolean;
 }
 
@@ -182,6 +171,7 @@ interface Container {
   readonly holder: {
     readonly projectId: ProjectId;
     readonly itemIds: Set<string>;
+    readonly accountIds: Set<string>;
     usesVault: boolean;
   };
   active: number;
@@ -511,6 +501,9 @@ const make = Effect.gen(function* () {
     const tracked = containers.get(input.name);
     const merge = (container: Container) => {
       for (const itemId of input.holder.itemIds) container.holder.itemIds.add(itemId);
+      for (const accountId of input.holder.accountIds ?? []) {
+        container.holder.accountIds.add(accountId);
+      }
       container.holder.usesVault ||= input.holder.usesVault;
     };
     // Settled before any heartbeat is touched: one left by a crashed T3 shares the heartbeat file,
@@ -553,7 +546,12 @@ const make = Effect.gen(function* () {
       );
       container = {
         name: input.name,
-        holder: { projectId: input.holder.projectId, itemIds: new Set(), usesVault: false },
+        holder: {
+          projectId: input.holder.projectId,
+          itemIds: new Set(),
+          accountIds: new Set(),
+          usesVault: false,
+        },
         active: 0,
         lastUsed: yield* Clock.currentTimeMillis,
         delivered: new Map(),

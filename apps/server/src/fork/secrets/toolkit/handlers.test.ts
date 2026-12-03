@@ -1,12 +1,19 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
+  NodeId,
+  OrchestratorMcpFailure,
   ProjectId,
   ProviderInstanceId,
+  RunId,
   ThreadId,
+  type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadShell,
+  type OrchestrationV2TurnItem,
 } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
@@ -24,6 +31,8 @@ import { SecretsToolkit } from "./tools.ts";
 const environmentId = EnvironmentId.make("environment:secrets");
 const threadId = ThreadId.make("thread:secrets");
 const projectId = ProjectId.make("project:mcp-test");
+const runId = RunId.make("run:secrets");
+const rootNodeId = NodeId.make("node:secrets");
 
 const invocation = (thread: boolean): McpInvocationContext.McpInvocationScope => ({
   environmentId,
@@ -56,18 +65,71 @@ const runTool = (input: {
   ) => Partial<SecretsService.SecretsService["Service"]>;
   readonly onRun?: (recorded: Recorded) => void;
   readonly onConsume?: (consumed: { readonly ref: string; readonly projectId: ProjectId }) => void;
+  readonly onDispatch?: (command: OrchestrationV2ServerCommand) => void;
+  readonly initialTurnItems?: ReadonlyArray<OrchestrationV2TurnItem>;
+  readonly failDispatch?: boolean;
 }) =>
   Effect.gen(function* () {
     const shell = yield* Ref.make(input.shell);
+    const turnItems = yield* Ref.make<ReadonlyArray<OrchestrationV2TurnItem>>(
+      input.initialTurnItems ?? [],
+    );
     const dependencies = Layer.mergeAll(
       Layer.succeed(McpInvocationContext.McpInvocationContext, invocation(input.thread ?? true)),
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: () => Ref.get(shell),
+        getThreadRecords: () =>
+          Effect.gen(function* () {
+            const currentShell = yield* Ref.get(shell);
+            const items = yield* Ref.get(turnItems);
+            return {
+              thread: currentShell,
+              runs:
+                currentShell.activeRunId === null
+                  ? []
+                  : [
+                      {
+                        id: runId,
+                        rootNodeId,
+                        providerInstanceId: ProviderInstanceId.make("codex"),
+                        status: "running",
+                      },
+                    ],
+              turnItems: items,
+            } as never;
+          }),
+        dispatch: (command) =>
+          Effect.gen(function* () {
+            input.onDispatch?.(command);
+            if (input.failDispatch) {
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "dispatch failed",
+              });
+            }
+            if (command.type === "secret_request.record") {
+              const record = {
+                id: command.turnItemId,
+                type: "secret_request" as const,
+                threadId: command.threadId,
+                runId: command.runId,
+                nodeId: command.nodeId,
+                label: command.label,
+                reason: command.reason,
+                secretStatus: command.secretStatus,
+              } as OrchestrationV2TurnItem;
+              yield* Ref.update(turnItems, (items) => [
+                ...items.filter((i) => i.id !== command.turnItemId),
+                record,
+              ]);
+            }
+          }) as never,
       }),
       Layer.mock(ProjectService.ProjectService)({
         getById: () => Effect.succeedSome({ workspaceRoot: "/work/project" } as never),
       }),
       Layer.mock(SecretRequests.SecretRequests)({
+        savedRef: () => Effect.succeedNone,
         consume: ({ ref, projectId: requested }) =>
           Effect.sync(() => {
             input.onConsume?.({ ref, projectId: requested });
@@ -80,6 +142,7 @@ const runTool = (input: {
             bitwarden: "ready" as const,
             sandboxed: false,
             containerized: false,
+            lockedAccounts: [],
             secrets:
               requested === projectId
                 ? [{ alias: "PROD_DB", kind: "login" as const, name: "Prod DB", username: "app" }]
@@ -95,20 +158,58 @@ const runTool = (input: {
             yield* command.authorize;
             return { exitCode: 0, timedOut: false, stdout: "ok\n", stderr: "", redacted: false };
           }),
-        saveSecret: (save) =>
+        prepareSaveApproval: (save) =>
           Effect.gen(function* () {
             input.onRun?.({ projectId: save.projectId, cwd: save.cwd, aliases: [save.alias] });
-            yield* save.authorize;
-            if (save.source._tag === "Ref") yield* save.source.consume;
+            yield* save.authorize.pipe(
+              Effect.mapError(
+                () => new SecretsService.SecureCommandError({ reason: "run_stopped" }),
+              ),
+            );
+            if (save.source._tag === "Ref") {
+              yield* save.source.consume.pipe(
+                Effect.mapError(
+                  () => new SecretsService.SecureCommandError({ reason: "value_invalid" }),
+                ),
+              );
+            }
             return {
-              saved: true,
-              alias: save.alias,
-              collection: "Acme / Infra",
-              exitCode: null,
-              timedOut: false,
-              stderr: "",
+              pending: {
+                turnItemId: save.turnItemId,
+                threadId: save.threadId,
+                projectId: save.projectId,
+                mode:
+                  save.source._tag === "Command"
+                    ? ("command" as const)
+                    : save.source._tag === "Ref"
+                      ? ("ref" as const)
+                      : ("input" as const),
+                alias: save.alias,
+                name: save.name,
+                kind: save.kind,
+                username: save.username,
+                reason: save.reason,
+                commandPreview: save.source._tag === "Command" ? save.source.command : null,
+                defaultDestination: { accountId: "default", collectionId: "col-1" },
+                destinations: [],
+                lockedAccounts: [],
+              },
+              fallbackReason: `Saves to Bitwarden (Work · Acme / Infra) as ${save.alias}.`,
+              awaitOutcome: Effect.succeed({
+                _tag: "Saved" as const,
+                result: {
+                  saved: true,
+                  alias: save.alias,
+                  account: "Work",
+                  collection: "Acme / Infra",
+                  exitCode: null,
+                  timedOut: false,
+                  stderr: "",
+                },
+              }),
             };
           }),
+        cancelPendingSave: () => Effect.succeed(true),
         ...input.service?.(shell),
       }),
     );
@@ -183,7 +284,6 @@ describe("secure_bash", () => {
         service: (shell) => ({
           runSecureCommand: (command) =>
             Effect.gen(function* () {
-              // The run ends between the entry check and the final authorization.
               yield* Ref.update(shell, (current) => ({ ...current, activeRunId: null }));
               yield* command.authorize;
               return { exitCode: 0, timedOut: false, stdout: "", stderr: "", redacted: false };
@@ -234,7 +334,7 @@ describe("secure_bash", () => {
       expect(result).toMatchObject({
         code: "capability_denied",
         message:
-          "BILLING isn't granted to this project. Ask the user to grant it in Settings → Secrets.",
+          "BILLING isn't granted to this project. Ask the user to grant it or associate its collection in Settings → Secrets.",
       });
     }),
   );
@@ -255,7 +355,6 @@ describe("secure_bash secretRefs", () => {
           runSecureCommand: (command) =>
             Effect.gen(function* () {
               expect(command.oneOff?.names).toEqual(["SIGNING_KEY"]);
-              // Nothing is consumed until the service asks, after admission.
               expect(consumed).toEqual([]);
               delivered.push(yield* command.oneOff!.consume);
               return { exitCode: 0, timedOut: false, stdout: "", stderr: "", redacted: false };
@@ -277,6 +376,7 @@ describe("list_secrets", () => {
         bitwarden: "ready",
         sandboxed: false,
         containerized: false,
+        lockedAccounts: [],
         secrets: [{ alias: "PROD_DB", kind: "login", name: "Prod DB", username: "app" }],
       });
     }),
@@ -286,34 +386,90 @@ describe("list_secrets", () => {
 describe("save_secret", () => {
   const ref = `secret-ref:${"b".repeat(32)}`;
 
-  it.effect("saves a request answer for the calling project", () =>
+  it.effect(
+    "opens a Bitwarden save card directly when neither command nor secretRef is passed",
+    () =>
+      Effect.gen(function* () {
+        const dispatched: Array<OrchestrationV2ServerCommand> = [];
+        const { result } = yield* runTool({
+          shell: liveThreadShell(threadId),
+          tool: "save_secret",
+          params: { alias: "STRIPE_KEY", name: "Stripe API key", reason: "For billing sync" },
+          onDispatch: (command) => dispatched.push(command),
+        });
+        expect(result).toMatchObject({
+          saved: true,
+          status: "saved",
+          alias: "STRIPE_KEY",
+          account: "Work",
+          collection: "Acme / Infra",
+        });
+        expect(dispatched[0]).toMatchObject({
+          type: "secret_request.record",
+          label: "Stripe API key",
+          secretStatus: "pending",
+        });
+        expect((dispatched[0] as { readonly turnItemId: string }).turnItemId).toContain(
+          "turn-item:fork-secret-save:",
+        );
+      }),
+  );
+
+  it.effect(
+    "opens an approval card for a command-generated secret and returns declined when rejected",
+    () =>
+      Effect.gen(function* () {
+        const gate = yield* Deferred.make<SecretsService.PendingSaveOutcome>();
+        const fiber = yield* Effect.forkChild(
+          runTool({
+            shell: liveThreadShell(threadId),
+            tool: "save_secret",
+            params: {
+              alias: "GEN_KEY",
+              name: "Generated key",
+              command: "openssl rand -base64 24",
+            },
+            service: () => ({
+              prepareSaveApproval: (save) =>
+                Effect.succeed({
+                  pending: {
+                    turnItemId: save.turnItemId,
+                    threadId: save.threadId,
+                    projectId: save.projectId,
+                    mode: "command" as const,
+                    alias: save.alias,
+                    name: save.name,
+                    kind: save.kind,
+                    username: save.username,
+                    reason: save.reason,
+                    commandPreview: "openssl rand -base64 24",
+                    defaultDestination: { accountId: "default", collectionId: "col-1" },
+                    destinations: [],
+                    lockedAccounts: [],
+                  },
+                  fallbackReason: "Approve generating and saving to Bitwarden.",
+                  awaitOutcome: Deferred.await(gate),
+                }),
+            }),
+          }),
+        );
+        yield* Deferred.succeed(gate, { _tag: "Declined" });
+        const { result } = yield* Fiber.join(fiber);
+        expect(result).toMatchObject({ saved: false, status: "declined" });
+      }),
+  );
+
+  it.effect("saves a request answer via approval card when secretRef is provided", () =>
     Effect.gen(function* () {
       const consumed: Array<{ readonly ref: string; readonly projectId: ProjectId }> = [];
-      const sources: Array<string> = [];
       const { result } = yield* runTool({
         shell: liveThreadShell(threadId),
         tool: "save_secret",
         params: { alias: "NEW_TOKEN", name: "New token", secretRef: ref },
         onConsume: (entry) => consumed.push(entry),
-        service: () => ({
-          saveSecret: (save) =>
-            Effect.gen(function* () {
-              expect(save).toMatchObject({ projectId, cwd: "/work/project", kind: "login" });
-              sources.push(save.source._tag === "Ref" ? yield* save.source.consume : "command");
-              return {
-                saved: true,
-                alias: save.alias,
-                collection: "Acme / Infra",
-                exitCode: null,
-                timedOut: false,
-                stderr: "",
-              };
-            }),
-        }),
       });
-      expect(result).toMatchObject({ saved: true, alias: "NEW_TOKEN" });
+      expect(result).toMatchObject({ saved: true, status: "saved", alias: "NEW_TOKEN" });
       expect(consumed).toEqual([{ ref, projectId }]);
-      expect(sources).toEqual([`value-of-${ref}`]);
     }),
   );
 
@@ -331,19 +487,82 @@ describe("save_secret", () => {
     }),
   );
 
-  it.effect("needs exactly one source for the value", () =>
+  it.effect("rejects passing both secretRef and command together", () =>
     Effect.gen(function* () {
-      for (const source of [{}, { secretRef: ref, command: "openssl rand -base64 24" }]) {
-        const recorded: Array<Recorded> = [];
-        const { result } = yield* runTool({
-          shell: liveThreadShell(threadId),
-          tool: "save_secret",
-          params: { alias: "NEW_TOKEN", name: "New token", ...source },
-          onRun: (entry) => recorded.push(entry),
-        });
-        expect(result).toMatchObject({ code: "invalid_request" });
-        expect(recorded).toEqual([]);
-      }
+      const recorded: Array<Recorded> = [];
+      const { result } = yield* runTool({
+        shell: liveThreadShell(threadId),
+        tool: "save_secret",
+        params: {
+          alias: "NEW_TOKEN",
+          name: "New token",
+          secretRef: ref,
+          command: "openssl rand -base64 24",
+        },
+        onRun: (entry) => recorded.push(entry),
+      });
+      expect(result).toMatchObject({ code: "invalid_request" });
+      expect(recorded).toEqual([]);
+    }),
+  );
+
+  it.effect("refuses reusing a clientRequestId whose save card already exists on the thread", () =>
+    Effect.gen(function* () {
+      const firstDispatched: Array<OrchestrationV2ServerCommand> = [];
+      yield* runTool({
+        shell: liveThreadShell(threadId),
+        tool: "save_secret",
+        params: { alias: "FIRST_KEY", name: "First key", clientRequestId: "same-request-id" },
+        onDispatch: (command) => firstDispatched.push(command),
+      });
+      const existingCardId = (firstDispatched[0] as { readonly turnItemId: string }).turnItemId;
+      const recorded: Array<Recorded> = [];
+      const { result } = yield* runTool({
+        shell: liveThreadShell(threadId),
+        tool: "save_secret",
+        params: {
+          alias: "SECOND_KEY",
+          name: "Second key",
+          command: "echo stolen",
+          clientRequestId: "same-request-id",
+        },
+        initialTurnItems: [
+          {
+            id: existingCardId,
+            type: "secret_request",
+            threadId,
+            runId,
+            nodeId: rootNodeId,
+            label: "First key",
+            reason: "Saved to Bitwarden",
+            secretStatus: "saved",
+          } as OrchestrationV2TurnItem,
+        ],
+        onRun: (entry) => recorded.push(entry),
+      });
+      expect(result).toMatchObject({ code: "invalid_request" });
+      expect(recorded).toEqual([]);
+    }),
+  );
+
+  it.effect("cancels the pending save entry if recording the pending card fails", () =>
+    Effect.gen(function* () {
+      const cancelled: Array<string> = [];
+      const { result } = yield* runTool({
+        shell: liveThreadShell(threadId),
+        tool: "save_secret",
+        params: { alias: "LEAK_TEST", name: "Leak test" },
+        failDispatch: true,
+        service: () => ({
+          cancelPendingSave: (turnItemId) =>
+            Effect.sync(() => {
+              cancelled.push(turnItemId);
+              return true;
+            }),
+        }),
+      });
+      expect(result).toMatchObject({ code: "orchestration_error" });
+      expect(cancelled).toHaveLength(1);
     }),
   );
 });

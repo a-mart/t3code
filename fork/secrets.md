@@ -14,21 +14,29 @@ This is the Bitwarden Password Manager, not Bitwarden Secrets Manager.
    Bitwarden's GitHub releases onto the host, checks it against a SHA-256 pinned in T3, and keeps it
    in its data folder. Each T3 update can pin a newer `bw`; **Update** appears next to the CLI when
    one is available. A `bw` you installed yourself, with Homebrew or npm, works too; on Windows, only a
-   `bw.exe`, so use T3's copy rather than npm's. T3 keeps its own
-   `bw` login under `~/.t3/userdata/bitwarden-cli`, so it never touches yours, and unlocking one never
-   locks the other.
-2. Use a dedicated Bitwarden account that can see only what agents should reach, for example a member
-   of one organization collection.
-3. In **Settings → Secrets**, choose the server, then run the sign-in command shown there once in a
-   terminal on the host and sign in as that account. A terminal in any T3 project on the host works.
-   On Windows, the command is for PowerShell. For an SSO account, add `--sso` after `login`. Select
-   **Check again**, then unlock with the master password.
-4. Under **Bitwarden collections**, choose the collections to sync and select **Save and sync**.
-   Logins share their password, secure notes their text, and SSH keys their private key.
-5. Under **Secrets**, open each secret's project menu and grant it to projects, or to **All projects**.
-   New secrets start with no projects. Rename an alias if you like; it is also the variable name.
-6. To let agents save new secrets, choose a collection under **Where agents save new secrets**. The
-   account T3 signs in with needs permission to edit items in it.
+   `bw.exe`, so use T3's copy rather than npm's. T3 keeps an isolated `bw` login per account (the
+   first/migrated account under `~/.t3/userdata/bitwarden-cli`, additional accounts under
+   `~/.t3/userdata/bitwarden-cli-accounts/<id>`), so it never touches yours, and unlocking one
+   account never locks another.
+2. Use dedicated Bitwarden accounts that can see only what agents should reach, for example one
+   account per organization.
+3. In **Settings → Secrets**, select **Add account** (optionally give it a nickname such as
+   "Work" or "Personal" and choose its server), then run the sign-in command shown for that account
+   once in a terminal on the host. A terminal in any T3 project on the host works. On Windows, the
+   command is for PowerShell. For an SSO account, add `--sso` after `login`. Select **Check again**,
+   then unlock with that account's master password. Repeat **Add account** for additional
+   Bitwarden accounts or organizations.
+4. Under each unlocked account's **Synced collections**, check the collections to sync and select
+   **Save and sync**. Logins share their password, secure notes their text, and SSH keys their
+   private key.
+5. Associate each synced collection with one or more T3 projects (or **All projects**) using its
+   project menu, or from **Settings → Projects → [Project] → Bitwarden secrets**. Every secret in
+   an associated collection is granted to those projects automatically, including new items added
+   in Bitwarden after a sync. You can still grant or rename individual secrets under **Secrets**.
+6. Under **How agents use secrets**, you can optionally pick a default save destination (host-wide
+   or per project). Every net-new `save_secret` opens an approval card in chat showing the item
+   details and preselected account & collection, where you can confirm or choose another unlocked
+   account and collection before saving.
 
 Settings → Secrets acts on one host at a time. Pick the host in the scope menu at the top of the page.
 
@@ -45,12 +53,15 @@ Settings → Secrets acts on one host at a time. Pick the host in the scope menu
   find safely, as with a PIN, the whole output stream is withheld instead. Output over 1 MiB per
   stream is withheld too.
 - Locking Bitwarden, removing a grant, or stopping the agent's turn stops the commands using it.
-- A value someone gave the agent through a T3 secret request can be passed to `secure_bash` the same
-  way, without Bitwarden.
-- `save_secret` keeps a new credential without the agent seeing it: one you type when the agent asks
-  through a secret request, or one a command creates, such as a generated password or a new API key.
-  It becomes a Bitwarden login or secure note in the collection you chose, granted to the agent's
-  project, and shows up under **Secrets** like any other. A command that fails saves nothing.
+- A one-time value someone gave the agent through a T3 secret request (`request_secret`, clearly
+  marked **One-time use** and not saved to Bitwarden) can be passed to `secure_bash` the same way,
+  without Bitwarden.
+- `save_secret` keeps a new credential in Bitwarden without the agent seeing it — either one you
+  enter directly in the **Save to Bitwarden** card or one a command creates (such as a generated
+  password or a new API key). Every net-new save opens an approval card showing the item name,
+  alias, type, optional username/command preview, and target Bitwarden account and collection (with
+  a selector to switch before saving). Once saved, it's granted to the project right away. A command
+  that fails saves nothing.
 - A private key pasted into a secret request loses its line breaks, since the field is a single
   line. T3 restores them, both when it saves the key and when a command uses one already saved that
   way.

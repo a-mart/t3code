@@ -1548,6 +1548,8 @@ export const layerWsRpc = (
       const feedbackStore = yield* FeedbackStore.FeedbackStore;
       const guestShares = yield* GuestShareService.GuestShareService;
       const forkHandlers = yield* ForkWs.handlers; // fork:
+      // fork: route upstream secret_request answers for Bitwarden save cards through Bitwarden
+      const forkAnswerSecretRequest = yield* ForkWs.makeAnswerSecretRequest;
       const pullRequests = yield* PullRequestService.PullRequestService;
       const issues = yield* IssueService.IssueService;
       const threadIssues = yield* ThreadIssueService.ThreadIssueService;
@@ -2521,7 +2523,7 @@ export const layerWsRpc = (
           ),
         [WS_METHODS.secretsAnswerRequest]: (input) =>
           Effect.annotateCurrentSpan({ "orchestration_v2.thread_id": input.threadId }).pipe(
-            Effect.andThen(secretRequests.answer(input)),
+            Effect.andThen(forkAnswerSecretRequest(input, secretRequests.answer(input))), // fork:
           ),
         [WS_METHODS.agentFeedbackAnswerRequest]: (input) => feedbackStore.answer(input),
         [WS_METHODS.scheduledTasksListWebhookDeliveries]: (input) =>

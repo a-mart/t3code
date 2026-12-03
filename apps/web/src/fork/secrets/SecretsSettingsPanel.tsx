@@ -1,11 +1,17 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork settings ship in English only */
 import {
   AuthSettingsWriteScope,
+  forkSecretAccountDisplayName,
+  forkSecretCollectionGrant,
+  forkSecretCollectionLabel,
   type EnvironmentId,
+  type ForkSecretGrant,
   type ForkSecretItem,
-  type ForkSecretsCollection,
+  type ForkSecretsAccountState,
+  type ForkSecretsCollectionProjectToggle,
   type ForkSecretsConfigureInput,
   type ForkSecretsDocker,
+  type ForkSecretsSaveDestination,
   type ForkSecretsState,
   type ProjectId,
 } from "@t3tools/contracts";
@@ -20,13 +26,17 @@ import {
   ChevronRightIcon,
   CopyIcon,
   DownloadIcon,
+  EllipsisIcon,
   KeyRoundIcon,
   LockIcon,
   LockOpenIcon,
   LogOutIcon,
+  PencilIcon,
+  PlusIcon,
   RefreshCwIcon,
   StickyNoteIcon,
   TerminalIcon,
+  Trash2Icon,
   TriangleAlertIcon,
   UsersIcon,
 } from "lucide-react";
@@ -88,9 +98,15 @@ import {
   addProjectsToGrant,
   aliasProblem,
   bitwardenServerChoice,
+  decodeSaveDestination,
+  effectiveItemGrant,
+  encodeSaveDestination,
+  findProjectAliasCollisions,
   grantSummary,
-  groupSecretsByCollection,
-  matchesSecretQuery,
+  groupSecretsByAccountCollection,
+  inheritedCollectionGrant,
+  resolveAutoSaveDestination,
+  saveDestinationChoices,
   serverHost,
   toggleProjectGrant,
   unlockTransportProblem,
@@ -101,6 +117,11 @@ import {
 const ITEM_FILTER_THRESHOLD = 8;
 
 type Outcome = { readonly ok: true } | { readonly ok: false; readonly message: string | null };
+
+interface ProjectOption {
+  readonly id: ProjectId;
+  readonly title: string;
+}
 
 function failureMessage(result: AtomCommandResult<unknown, unknown>): string | null {
   if (result._tag === "Success" || isAtomCommandInterrupted(result)) return null;
@@ -124,9 +145,25 @@ export function SecretsSettingsPanel({ environmentId }: { readonly environmentId
   const [busy, setBusy] = useState<string | null>(null);
   const prepared = Option.getOrNull(usePreparedConnection(environmentId));
   const projects = useProjects().filter((project) => project.environmentId === environmentId);
+  const projectOptions: ReadonlyArray<ProjectOption> = projects.map((project) => ({
+    id: project.id,
+    title: project.title,
+  }));
   const commands = {
     configure: useAtomCommand(forkSecrets.configure, {
       label: "secrets settings",
+      reportFailure: false,
+    }),
+    addAccount: useAtomCommand(forkSecrets.addAccount, {
+      label: "add Bitwarden account",
+      reportFailure: false,
+    }),
+    updateAccount: useAtomCommand(forkSecrets.updateAccount, {
+      label: "update Bitwarden account",
+      reportFailure: false,
+    }),
+    removeAccount: useAtomCommand(forkSecrets.removeAccount, {
+      label: "remove Bitwarden account",
       reportFailure: false,
     }),
     unlock: useAtomCommand(forkSecrets.unlock, { label: "unlock Bitwarden", reportFailure: false }),
@@ -140,8 +177,16 @@ export function SecretsSettingsPanel({ environmentId }: { readonly environmentId
       label: "choose Bitwarden collections",
       reportFailure: false,
     }),
+    updateCollection: useAtomCommand(forkSecrets.updateCollection, {
+      label: "update collection projects",
+      reportFailure: false,
+    }),
     updateItem: useAtomCommand(forkSecrets.updateItem, {
       label: "update secret",
+      reportFailure: false,
+    }),
+    setProjectSaveDestination: useAtomCommand(forkSecrets.setProjectSaveDestination, {
+      label: "update project save destination",
       reportFailure: false,
     }),
     installCli: useAtomCommand(forkSecrets.installCli, {
@@ -173,7 +218,6 @@ export function SecretsSettingsPanel({ environmentId }: { readonly environmentId
       setSnapshot({ state: result.value, at: Date.now() });
       return { ok: true };
     }
-    // A failed command can still change state, as when an unlock finds the account signed out.
     if (!isAtomCommandInterrupted(result)) query.refresh();
     return { ok: false, message: failureMessage(result) };
   };
@@ -218,53 +262,90 @@ export function SecretsSettingsPanel({ environmentId }: { readonly environmentId
   }
 
   const env = { environmentId };
-  const connected = state.status === "ready" || state.status === "locked";
+  const hasAnySyncedOrItems = state.accounts.some(
+    (account) => account.items.length > 0 || account.selectedCollections.length > 0,
+  );
+
   return (
     <SettingsPageContainer>
-      <BitwardenSection
+      <BitwardenAccountsSection
         state={state}
+        projects={projectOptions}
         environmentLabel={environmentLabel}
         transportProblem={transportProblem}
         busy={busy}
         onRefresh={query.refresh}
         onConfigure={(input) => run("configure", () => commands.configure({ ...env, input }))}
-        onUnlock={(password) =>
-          run("unlock", () => commands.unlock({ ...env, input: { password } }))
+        onInstallCli={() => run("install", () => commands.installCli({ ...env, input: {} }))}
+        onAddAccount={(input) => run("add-account", () => commands.addAccount({ ...env, input }))}
+        onUpdateAccount={(input) =>
+          run(`update-account:${input.accountId}`, () => commands.updateAccount({ ...env, input }))
         }
-        onLock={() => run("lock", () => commands.lock({ ...env, input: {} }))}
-        onLogout={async () => {
-          const message = `Log out of Bitwarden on ${environmentLabel}?\nAgents lose access to secrets until you sign in again. Collections and grants are kept.`;
+        onRemoveAccount={async (account) => {
+          const name = forkSecretAccountDisplayName(account);
+          const message = `Remove Bitwarden account "${name}" from ${environmentLabel}?\nThis logs out this account on ${environmentLabel} and clears its synced collections and grants.`;
           const confirmed =
             (await requestConfirmDialog(message, { variant: "destructive" })) ??
             window.confirm(message);
           if (!confirmed) return { ok: false, message: null };
-          return run("logout", () => commands.logout({ ...env, input: {} }));
+          return run(`remove:${account.id}`, () =>
+            commands.removeAccount({ ...env, input: { accountId: account.id } }),
+          );
         }}
-        onSync={() => run("sync", () => commands.sync({ ...env, input: {} }))}
-        onInstall={() => run("install", () => commands.installCli({ ...env, input: {} }))}
+        onUnlock={(accountId, password) =>
+          run(`unlock:${accountId}`, () =>
+            commands.unlock({ ...env, input: { accountId, password } }),
+          )
+        }
+        onLock={(accountId) =>
+          run(`lock:${accountId}`, () => commands.lock({ ...env, input: { accountId } }))
+        }
+        onLogout={async (account) => {
+          const name = forkSecretAccountDisplayName(account);
+          const message = `Log out of "${name}" on ${environmentLabel}?\nAgents lose access to its secrets until you sign in again. Collections and grants are kept.`;
+          const confirmed =
+            (await requestConfirmDialog(message, { variant: "destructive" })) ??
+            window.confirm(message);
+          if (!confirmed) return { ok: false, message: null };
+          return run(`logout:${account.id}`, () =>
+            commands.logout({ ...env, input: { accountId: account.id } }),
+          );
+        }}
+        onSync={(accountId) =>
+          run(`sync:${accountId}`, () => commands.sync({ ...env, input: { accountId } }))
+        }
+        onSetCollections={(accountId, collectionIds) =>
+          run(`collections:${accountId}`, () =>
+            commands.setCollections({ ...env, input: { accountId, collectionIds } }),
+          )
+        }
+        onUpdateCollection={(accountId, collectionId, update) =>
+          run(`collection-grant:${accountId}:${collectionId}`, () =>
+            commands.updateCollection({ ...env, input: { accountId, collectionId, ...update } }),
+          )
+        }
       />
-      {connected ? (
-        <CollectionsSection
-          state={state}
-          busy={busy}
-          onSave={(collectionIds) =>
-            run("collections", () => commands.setCollections({ ...env, input: { collectionIds } }))
-          }
-        />
-      ) : null}
-      {state.items.length > 0 || state.selectedCollections.length > 0 ? (
+      {hasAnySyncedOrItems ? (
         <SecretsSection
           state={state}
-          projects={projects.map((project) => ({ id: project.id, title: project.title }))}
+          projects={projectOptions}
           onUpdate={(input) =>
-            run(`item:${input.itemId}`, () => commands.updateItem({ ...env, input }))
+            run(`item:${input.accountId}:${input.itemId}`, () =>
+              commands.updateItem({ ...env, input }),
+            )
           }
         />
       ) : null}
       <AgentsSection
         state={state}
+        projects={projectOptions}
         busy={busy}
         onConfigure={(input) => run("configure", () => commands.configure({ ...env, input }))}
+        onSetProjectSaveDestination={(projectId, destination) =>
+          run(`project-save:${projectId}`, () =>
+            commands.setProjectSaveDestination({ ...env, input: { projectId, destination } }),
+          )
+        }
         onInstallSandbox={() =>
           run("install-sandbox", () => commands.installSandbox({ ...env, input: {} }))
         }
@@ -330,8 +411,8 @@ function CopyableCommand({ command }: { readonly command: string }) {
   );
 }
 
-function statusBadge(state: ForkSecretsState) {
-  switch (state.status) {
+function accountStatusBadge(status: ForkSecretsAccountState["status"]) {
+  switch (status) {
     case "ready":
       return (
         <Badge variant="success">
@@ -346,125 +427,741 @@ function statusBadge(state: ForkSecretsState) {
       );
     case "unauthenticated":
       return <Badge variant="secondary">Not signed in</Badge>;
-    case "cli_missing":
-    case "cli_unusable":
-      return <Badge variant="warning">CLI needed</Badge>;
   }
 }
 
-interface BitwardenSectionProps {
+interface BitwardenAccountsSectionProps {
   readonly state: ForkSecretsState;
+  readonly projects: ReadonlyArray<ProjectOption>;
   readonly environmentLabel: string;
   readonly transportProblem: UnlockTransportProblem | null;
   readonly busy: string | null;
   readonly onRefresh: () => void;
   readonly onConfigure: (input: ForkSecretsConfigureInput) => Promise<Outcome>;
-  readonly onUnlock: (password: string) => Promise<Outcome>;
-  readonly onLock: () => Promise<Outcome>;
-  readonly onLogout: () => Promise<Outcome>;
-  readonly onSync: () => Promise<Outcome>;
-  readonly onInstall: () => Promise<Outcome>;
+  readonly onInstallCli: () => Promise<Outcome>;
+  readonly onAddAccount: (input: {
+    readonly label?: string | null;
+    readonly serverUrl?: string | null;
+  }) => Promise<Outcome>;
+  readonly onUpdateAccount: (input: {
+    readonly accountId: string;
+    readonly label?: string | null;
+    readonly serverUrl?: string | null;
+    readonly keepUnlocked?: boolean;
+  }) => Promise<Outcome>;
+  readonly onRemoveAccount: (account: ForkSecretsAccountState) => Promise<Outcome>;
+  readonly onUnlock: (accountId: string, password: string) => Promise<Outcome>;
+  readonly onLock: (accountId: string) => Promise<Outcome>;
+  readonly onLogout: (account: ForkSecretsAccountState) => Promise<Outcome>;
+  readonly onSync: (accountId: string) => Promise<Outcome>;
+  readonly onSetCollections: (
+    accountId: string,
+    collectionIds: ReadonlyArray<string>,
+  ) => Promise<Outcome>;
+  readonly onUpdateCollection: (
+    accountId: string,
+    collectionId: string,
+    update:
+      | { readonly grant: ForkSecretGrant }
+      | { readonly projectToggle: ForkSecretsCollectionProjectToggle },
+  ) => Promise<Outcome>;
 }
 
-function BitwardenSection(props: BitwardenSectionProps) {
+function BitwardenAccountsSection(props: BitwardenAccountsSectionProps) {
   const searchableSetting = useSearchableSetting();
   const { state } = props;
-  const nowMinute = useNowMinute();
-  const connected = state.status === "ready" || state.status === "locked";
-  const account = state.account;
-  const description =
-    state.status === "ready" || state.status === "locked"
-      ? [
-          account?.email ? `Signed in as ${account.email}` : "Signed in",
-          `on ${serverHost(account?.serverUrl ?? state.serverUrl)}`,
-          state.lastSyncedAt
-            ? `· synced ${formatRelativeTimeLabel(state.lastSyncedAt, Date.parse(`${nowMinute}:00.000Z`))}`
-            : null,
-        ]
-          .filter(Boolean)
-          .join(" ")
-      : state.status === "unauthenticated"
-        ? `Sign in with a Bitwarden account so agents on ${props.environmentLabel} can use its secrets.`
-        : `T3 uses the official Bitwarden CLI (bw) on ${props.environmentLabel}.`;
+  const [adding, setAdding] = useState(false);
+  const cliReady = state.cliStatus === "ready";
 
   return (
     <SettingsSection
       {...searchableSetting("fork-secrets-bitwarden")}
       title="Password manager"
       icon={<KeyRoundIcon className="size-3.5" />}
+      headerAction={
+        cliReady ? (
+          <Button
+            size="xs"
+            variant="outline"
+            disabled={props.busy !== null}
+            onClick={() => setAdding((open) => !open)}
+          >
+            <PlusIcon /> {adding ? "Cancel" : "Add account"}
+          </Button>
+        ) : null
+      }
     >
-      <SettingsRow
-        title="Bitwarden"
-        description={description}
-        status={statusBadge(state)}
-        control={
-          state.status === "ready" ? (
-            <div className="flex items-center gap-1.5">
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={props.busy !== null}
-                onClick={() => void props.onSync()}
-              >
-                {props.busy === "sync" ? <Spinner /> : <RefreshCwIcon />} Sync now
-              </Button>
-              <Button
-                size="xs"
-                variant="outline"
-                disabled={props.busy !== null}
-                onClick={() => void props.onLock()}
-              >
-                <LockIcon /> Lock
-              </Button>
-              <AccountMenu busy={props.busy} onLogout={props.onLogout} />
-            </div>
-          ) : state.status === "locked" ? (
-            <AccountMenu busy={props.busy} onLogout={props.onLogout} />
-          ) : null
-        }
-      >
-        <div className="grid gap-3 pt-1 pb-3">
-          {props.transportProblem &&
-          (state.status === "locked" || state.status === "unauthenticated") ? (
-            <TransportNotice
-              problem={props.transportProblem}
+      {!cliReady ? (
+        <SettingsRow
+          title="Bitwarden CLI"
+          description={`T3 uses the official Bitwarden CLI (bw) on ${props.environmentLabel}.`}
+          status={<Badge variant="warning">CLI needed</Badge>}
+        >
+          <div className="grid gap-3 pt-1 pb-3">
+            <CliSetup
+              state={state}
               environmentLabel={props.environmentLabel}
+              busy={props.busy}
+              onRefresh={props.onRefresh}
+              onConfigure={props.onConfigure}
+              onInstall={props.onInstallCli}
             />
-          ) : null}
-          {state.status === "cli_missing" || state.status === "cli_unusable" ? (
-            <CliSetup {...props} />
-          ) : null}
-          {state.status === "unauthenticated" ? <SignInForm {...props} /> : null}
-          {state.status === "locked" ? <UnlockForm {...props} /> : null}
-        </div>
-      </SettingsRow>
-      {connected ? <KeepUnlockedRow {...props} /> : null}
-      {state.status !== "cli_missing" ? <CliRow {...props} /> : null}
+          </div>
+        </SettingsRow>
+      ) : null}
+
+      {cliReady && (adding || state.accounts.length === 0) ? (
+        <AddAccountRow
+          environmentLabel={props.environmentLabel}
+          busy={props.busy}
+          showCancel={state.accounts.length > 0}
+          onCancel={() => setAdding(false)}
+          onAdd={async (input) => {
+            const outcome = await props.onAddAccount(input);
+            if (outcome.ok) setAdding(false);
+            return outcome;
+          }}
+        />
+      ) : null}
+
+      {cliReady
+        ? state.accounts.map((account) => (
+            <AccountBlock
+              key={account.id}
+              account={account}
+              projects={props.projects}
+              environmentLabel={props.environmentLabel}
+              transportProblem={props.transportProblem}
+              busy={props.busy}
+              onRefresh={props.onRefresh}
+              onUpdateAccount={props.onUpdateAccount}
+              onRemoveAccount={props.onRemoveAccount}
+              onUnlock={props.onUnlock}
+              onLock={props.onLock}
+              onLogout={props.onLogout}
+              onSync={props.onSync}
+              onSetCollections={props.onSetCollections}
+              onUpdateCollection={props.onUpdateCollection}
+            />
+          ))
+        : null}
+
+      {state.cliStatus !== "cli_missing" ? (
+        <CliRow
+          state={state}
+          environmentLabel={props.environmentLabel}
+          busy={props.busy}
+          onRefresh={props.onRefresh}
+          onConfigure={props.onConfigure}
+          onInstall={props.onInstallCli}
+        />
+      ) : null}
     </SettingsSection>
   );
 }
 
-function AccountMenu({
+function selectedServerUrl(choice: BitwardenServerChoice, selfHostedUrl: string) {
+  return choice === "self-hosted"
+    ? selfHostedUrl.trim()
+    : (BITWARDEN_SERVERS.find((entry) => entry.id === choice)?.url ?? null);
+}
+
+function AddAccountRow({
+  environmentLabel,
   busy,
-  onLogout,
+  showCancel,
+  onCancel,
+  onAdd,
 }: {
+  readonly environmentLabel: string;
   readonly busy: string | null;
-  readonly onLogout: () => Promise<Outcome>;
+  readonly showCancel: boolean;
+  readonly onCancel: () => void;
+  readonly onAdd: (input: {
+    readonly label?: string | null;
+    readonly serverUrl?: string | null;
+  }) => Promise<Outcome>;
 }) {
+  const [label, setLabel] = useState("");
+  const [server, setServer] = useState<BitwardenServerChoice>("us");
+  const [selfHostedUrl, setSelfHostedUrl] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const pending = busy === "add-account";
+
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    const serverUrl = selectedServerUrl(server, selfHostedUrl);
+    if (server === "self-hosted" && !serverUrl) {
+      setError("Enter a server URL that starts with https://.");
+      return;
+    }
+    const outcome = await onAdd({
+      label: label.trim() === "" ? null : label.trim(),
+      serverUrl,
+    });
+    setError(outcome.ok ? null : outcome.message);
+  };
+
+  return (
+    <SettingsRow
+      title={showCancel ? "Add Bitwarden account" : "Connect Bitwarden"}
+      description={`Each account uses its own isolated bw login on ${environmentLabel}, so you can connect multiple organizations at once.`}
+    >
+      <form className="grid gap-3 pt-1 pb-3" onSubmit={(event) => void submit(event)}>
+        <div className="grid min-w-0 gap-3 sm:grid-cols-2">
+          <div className="grid gap-1.5">
+            <Label htmlFor="add-bw-label">Account name (optional)</Label>
+            <Input
+              id="add-bw-label"
+              size="sm"
+              autoComplete="off"
+              placeholder="e.g. Work, Client A, Personal"
+              value={label}
+              disabled={pending}
+              onChange={(event) => setLabel(event.target.value)}
+            />
+          </div>
+          <div className="grid gap-1.5">
+            <Label htmlFor="add-bw-server">Server</Label>
+            <Select
+              value={server}
+              disabled={pending}
+              onValueChange={(value) => {
+                const choice = BITWARDEN_SERVERS.find((entry) => entry.id === value)?.id;
+                if (choice !== undefined) setServer(choice);
+              }}
+            >
+              <SelectTrigger id="add-bw-server" size="sm">
+                <SelectValue>
+                  {BITWARDEN_SERVERS.find((entry) => entry.id === server)?.label}
+                </SelectValue>
+              </SelectTrigger>
+              <SelectPopup>
+                {BITWARDEN_SERVERS.map((entry) => (
+                  <SelectItem key={entry.id} value={entry.id}>
+                    {entry.label}
+                  </SelectItem>
+                ))}
+              </SelectPopup>
+            </Select>
+          </div>
+        </div>
+        {server === "self-hosted" ? (
+          <div className="grid gap-1.5">
+            <Label htmlFor="add-bw-server-url">Server URL</Label>
+            <Input
+              id="add-bw-server-url"
+              size="sm"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="https://vault.example.com"
+              value={selfHostedUrl}
+              disabled={pending}
+              onChange={(event) => setSelfHostedUrl(event.target.value)}
+            />
+          </div>
+        ) : null}
+        <FormError message={error} />
+        <div className="flex items-center gap-2">
+          <Button type="submit" size="sm" disabled={busy !== null}>
+            {pending ? <Spinner /> : <PlusIcon />} Add account
+          </Button>
+          {showCancel ? (
+            <Button type="button" size="sm" variant="ghost" disabled={pending} onClick={onCancel}>
+              Cancel
+            </Button>
+          ) : null}
+        </div>
+      </form>
+    </SettingsRow>
+  );
+}
+
+function AccountBlock({
+  account,
+  projects,
+  environmentLabel,
+  transportProblem,
+  busy,
+  onRefresh,
+  onUpdateAccount,
+  onRemoveAccount,
+  onUnlock,
+  onLock,
+  onLogout,
+  onSync,
+  onSetCollections,
+  onUpdateCollection,
+}: {
+  readonly account: ForkSecretsAccountState;
+  readonly projects: ReadonlyArray<ProjectOption>;
+  readonly environmentLabel: string;
+  readonly transportProblem: UnlockTransportProblem | null;
+  readonly busy: string | null;
+  readonly onRefresh: () => void;
+  readonly onUpdateAccount: BitwardenAccountsSectionProps["onUpdateAccount"];
+  readonly onRemoveAccount: BitwardenAccountsSectionProps["onRemoveAccount"];
+  readonly onUnlock: BitwardenAccountsSectionProps["onUnlock"];
+  readonly onLock: BitwardenAccountsSectionProps["onLock"];
+  readonly onLogout: BitwardenAccountsSectionProps["onLogout"];
+  readonly onSync: BitwardenAccountsSectionProps["onSync"];
+  readonly onSetCollections: BitwardenAccountsSectionProps["onSetCollections"];
+  readonly onUpdateCollection: BitwardenAccountsSectionProps["onUpdateCollection"];
+}) {
+  const nowMinute = useNowMinute();
+  const [renaming, setRenaming] = useState(false);
+  const [labelDraft, setLabelDraft] = useState(account.label ?? "");
+  const [keepError, setKeepError] = useState<string | null>(null);
+  const connected = account.status === "ready" || account.status === "locked";
+  const displayName = forkSecretAccountDisplayName(account);
+  const subtitleParts = [
+    account.label && account.email ? account.email : null,
+    connected ? `on ${serverHost(account.serverUrl)}` : `Server: ${serverHost(account.serverUrl)}`,
+    account.lastSyncedAt
+      ? `· synced ${formatRelativeTimeLabel(account.lastSyncedAt, Date.parse(`${nowMinute}:00.000Z`))}`
+      : null,
+  ].filter(Boolean);
+
+  const commitRename = async (event: FormEvent) => {
+    event.preventDefault();
+    const outcome = await onUpdateAccount({
+      accountId: account.id,
+      label: labelDraft.trim() === "" ? null : labelDraft.trim(),
+    });
+    if (outcome.ok) setRenaming(false);
+  };
+
+  return (
+    <div className="border-t border-border/60 first:border-t-0">
+      <SettingsRow
+        title={displayName}
+        description={subtitleParts.join(" ")}
+        status={accountStatusBadge(account.status)}
+        control={
+          <div className="flex items-center gap-1.5">
+            {account.status === "ready" ? (
+              <>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() => void onSync(account.id)}
+                >
+                  {busy === `sync:${account.id}` ? <Spinner /> : <RefreshCwIcon />} Sync
+                </Button>
+                <Button
+                  size="xs"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() => void onLock(account.id)}
+                >
+                  <LockIcon /> Lock
+                </Button>
+              </>
+            ) : null}
+            <AccountActionsMenu
+              account={account}
+              busy={busy}
+              onRename={() => {
+                setLabelDraft(account.label ?? "");
+                setRenaming((open) => !open);
+              }}
+              onLogout={() => void onLogout(account)}
+              onRemove={() => void onRemoveAccount(account)}
+            />
+          </div>
+        }
+      >
+        <div className="grid gap-3 pt-1 pb-3">
+          {renaming ? (
+            <form
+              className="flex items-center gap-2"
+              onSubmit={(event) => void commitRename(event)}
+            >
+              <Input
+                size="sm"
+                aria-label="Account nickname"
+                placeholder="Account nickname (optional)"
+                value={labelDraft}
+                onChange={(event) => setLabelDraft(event.target.value)}
+              />
+              <Button type="submit" size="xs" disabled={busy !== null}>
+                Save
+              </Button>
+              <Button type="button" size="xs" variant="ghost" onClick={() => setRenaming(false)}>
+                Cancel
+              </Button>
+            </form>
+          ) : null}
+
+          {transportProblem &&
+          (account.status === "locked" || account.status === "unauthenticated") ? (
+            <TransportNotice problem={transportProblem} environmentLabel={environmentLabel} />
+          ) : null}
+
+          {account.status === "unauthenticated" ? (
+            <AccountSignInForm
+              account={account}
+              environmentLabel={environmentLabel}
+              busy={busy}
+              onRefresh={onRefresh}
+              onUpdateAccount={onUpdateAccount}
+            />
+          ) : null}
+
+          {account.status === "locked" ? (
+            <AccountUnlockForm
+              account={account}
+              transportProblem={transportProblem}
+              busy={busy}
+              onUnlock={(password) => onUnlock(account.id, password)}
+            />
+          ) : null}
+
+          {connected ? (
+            <div className="flex items-center justify-between gap-3 rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
+              <div className="min-w-0">
+                <p className="text-xs font-medium text-foreground">Stay unlocked across restarts</p>
+                <p className="text-xs text-muted-foreground">
+                  Saves this account's session key in T3's data folder so scheduled tasks keep
+                  working after restarts.
+                </p>
+                {keepError ? <p className="text-xs text-destructive">{keepError}</p> : null}
+              </div>
+              <Switch
+                checked={account.keepUnlocked}
+                disabled={busy !== null}
+                aria-label={`Stay unlocked across restarts for ${displayName}`}
+                onCheckedChange={(keepUnlocked) =>
+                  void onUpdateAccount({ accountId: account.id, keepUnlocked }).then((outcome) =>
+                    setKeepError(outcome.ok ? null : outcome.message),
+                  )
+                }
+              />
+            </div>
+          ) : null}
+
+          {connected ? (
+            <AccountCollectionsPanel
+              account={account}
+              projects={projects}
+              busy={busy}
+              onSaveCollections={(collectionIds) => onSetCollections(account.id, collectionIds)}
+              onUpdateCollection={(collectionId, update) =>
+                onUpdateCollection(account.id, collectionId, update)
+              }
+            />
+          ) : null}
+        </div>
+      </SettingsRow>
+    </div>
+  );
+}
+
+function AccountActionsMenu({
+  account,
+  busy,
+  onRename,
+  onLogout,
+  onRemove,
+}: {
+  readonly account: ForkSecretsAccountState;
+  readonly busy: string | null;
+  readonly onRename: () => void;
+  readonly onLogout: () => void;
+  readonly onRemove: () => void;
+}) {
+  const pending = busy === `logout:${account.id}` || busy === `remove:${account.id}`;
   return (
     <Menu>
       <MenuTrigger
-        render={<Button size="xs" variant="ghost-muted" disabled={busy !== null} />}
-        aria-label="Bitwarden account actions"
+        render={<Button size="icon-xs" variant="ghost-muted" disabled={busy !== null} />}
+        aria-label={`Actions for ${forkSecretAccountDisplayName(account)}`}
       >
-        {busy === "logout" ? <Spinner /> : <LogOutIcon />}
+        {pending ? <Spinner /> : <EllipsisIcon />}
       </MenuTrigger>
       <MenuPopup align="end">
-        <MenuItem onClick={() => void onLogout()}>
-          <LogOutIcon /> Log out of Bitwarden
+        <MenuItem onClick={onRename}>
+          <PencilIcon /> Rename account
+        </MenuItem>
+        {account.status !== "unauthenticated" ? (
+          <MenuItem onClick={onLogout}>
+            <LogOutIcon /> Log out
+          </MenuItem>
+        ) : null}
+        <MenuSeparator />
+        <MenuItem variant="destructive" onClick={onRemove}>
+          <Trash2Icon /> Remove account
         </MenuItem>
       </MenuPopup>
     </Menu>
+  );
+}
+
+function AccountSignInForm({
+  account,
+  environmentLabel,
+  busy,
+  onRefresh,
+  onUpdateAccount,
+}: {
+  readonly account: ForkSecretsAccountState;
+  readonly environmentLabel: string;
+  readonly busy: string | null;
+  readonly onRefresh: () => void;
+  readonly onUpdateAccount: BitwardenAccountsSectionProps["onUpdateAccount"];
+}) {
+  const [server, setServer] = useState<BitwardenServerChoice>(() =>
+    bitwardenServerChoice(account.serverUrl),
+  );
+  const [selfHostedUrl, setSelfHostedUrl] = useState(
+    server === "self-hosted" ? (account.serverUrl ?? "") : "",
+  );
+  const [error, setError] = useState<string | null>(null);
+
+  const applyServer = async (choice: BitwardenServerChoice, url: string) => {
+    const serverUrl = selectedServerUrl(choice, url);
+    if (serverUrl === "") return;
+    const outcome = await onUpdateAccount({ accountId: account.id, serverUrl });
+    setError(outcome.ok ? null : outcome.message);
+  };
+
+  return (
+    <div className="grid gap-3">
+      <fieldset disabled={busy !== null} className="grid min-w-0 gap-3 sm:grid-cols-2">
+        <div className="grid gap-1.5">
+          <Label htmlFor={`secrets-server-${account.id}`}>Server</Label>
+          <Select
+            value={server}
+            onValueChange={(value) => {
+              const choice = BITWARDEN_SERVERS.find((entry) => entry.id === value)?.id;
+              if (choice === undefined) return;
+              setServer(choice);
+              if (choice !== "self-hosted") void applyServer(choice, "");
+            }}
+          >
+            <SelectTrigger id={`secrets-server-${account.id}`} size="sm">
+              <SelectValue>
+                {BITWARDEN_SERVERS.find((entry) => entry.id === server)?.label}
+              </SelectValue>
+            </SelectTrigger>
+            <SelectPopup>
+              {BITWARDEN_SERVERS.map((entry) => (
+                <SelectItem key={entry.id} value={entry.id}>
+                  {entry.label}
+                </SelectItem>
+              ))}
+            </SelectPopup>
+          </Select>
+        </div>
+        {server === "self-hosted" ? (
+          <div className="grid gap-1.5">
+            <Label htmlFor={`secrets-server-url-${account.id}`}>Server URL</Label>
+            <Input
+              id={`secrets-server-url-${account.id}`}
+              size="sm"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="https://vault.example.com"
+              value={selfHostedUrl}
+              onChange={(event) => setSelfHostedUrl(event.target.value)}
+              onBlur={() => void applyServer("self-hosted", selfHostedUrl)}
+            />
+          </div>
+        ) : null}
+      </fieldset>
+      <FormError message={error} />
+      {account.loginCommand ? (
+        <div className="grid gap-2">
+          <p className="max-w-md text-xs text-muted-foreground">
+            Run this once in a terminal on {environmentLabel} and sign in for this account. It keeps
+            this login isolated from your personal bw and other T3 accounts. Then check again and
+            unlock here.
+          </p>
+          <CopyableCommand command={account.loginCommand} />
+          <div>
+            <RetryButton onClick={onRefresh} />
+          </div>
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function AccountUnlockForm({
+  account,
+  transportProblem,
+  busy,
+  onUnlock,
+}: {
+  readonly account: ForkSecretsAccountState;
+  readonly transportProblem: UnlockTransportProblem | null;
+  readonly busy: string | null;
+  readonly onUnlock: (password: string) => Promise<Outcome>;
+}) {
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const blocked = transportProblem !== null;
+  const pending = busy === `unlock:${account.id}`;
+  const submit = async (event: FormEvent) => {
+    event.preventDefault();
+    if (blocked || pending || !password) return;
+    const outcome = await onUnlock(password);
+    setPassword("");
+    setError(outcome.ok ? null : outcome.message);
+  };
+  return (
+    <form className="grid gap-1.5" onSubmit={(event) => void submit(event)}>
+      <Label htmlFor={`secrets-unlock-${account.id}`}>Master password</Label>
+      <div className="flex gap-2">
+        <SecretInput
+          id={`secrets-unlock-${account.id}`}
+          size="sm"
+          value={password}
+          placeholder="Unlock to let agents use this account's secrets"
+          disabled={blocked || pending}
+          onChange={(event) => setPassword(event.target.value)}
+        />
+        <Button type="submit" size="sm" disabled={blocked || pending || !password}>
+          {pending ? <Spinner /> : <LockOpenIcon />} Unlock
+        </Button>
+      </div>
+      <FormError message={error} />
+    </form>
+  );
+}
+
+function AccountCollectionsPanel({
+  account,
+  projects,
+  busy,
+  onSaveCollections,
+  onUpdateCollection,
+}: {
+  readonly account: ForkSecretsAccountState;
+  readonly projects: ReadonlyArray<ProjectOption>;
+  readonly busy: string | null;
+  readonly onSaveCollections: (collectionIds: ReadonlyArray<string>) => Promise<Outcome>;
+  readonly onUpdateCollection: (
+    collectionId: string,
+    update:
+      | { readonly grant: ForkSecretGrant }
+      | { readonly projectToggle: ForkSecretsCollectionProjectToggle },
+  ) => Promise<Outcome>;
+}) {
+  const savedIds = account.selectedCollections.map((collection) => collection.id);
+  const savedById = new Map(
+    account.selectedCollections.map((collection) => [collection.id, collection]),
+  );
+  const [draft, setDraft] = useState<ReadonlyArray<string> | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const selected = new Set(draft ?? savedIds);
+  const changed =
+    draft !== null &&
+    (draft.length !== savedIds.length || draft.some((id) => !savedIds.includes(id)));
+  const pending = busy === `collections:${account.id}`;
+  const titleFor = (projectId: ProjectId) =>
+    projects.find((project) => project.id === projectId)?.title ?? null;
+
+  if (account.status !== "ready") {
+    return (
+      <div className="grid gap-1 rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
+        <p className="text-xs font-medium text-foreground">Synced collections</p>
+        <p className="text-xs text-muted-foreground">
+          {account.selectedCollections.length === 0
+            ? "Unlock this account to choose collections and associate them with projects."
+            : `${account.selectedCollections
+                .map((collection) => {
+                  const g = forkSecretCollectionGrant(collection);
+                  const proj = grantSummary(g, titleFor);
+                  return `${forkSecretCollectionLabel(collection)} (${proj})`;
+                })
+                .join(", ")}. Unlock to change synced collections.`}
+        </p>
+      </div>
+    );
+  }
+
+  const save = async () => {
+    const outcome = await onSaveCollections([...selected]);
+    if (outcome.ok) setDraft(null);
+    setError(outcome.ok ? null : outcome.message);
+  };
+
+  return (
+    <div className="grid gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-2.5">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <p className="text-xs font-medium text-foreground">Synced collections</p>
+          <p className="text-xs text-muted-foreground">
+            Check collections to sync, then associate each synced collection with T3 projects so all
+            secrets in it are granted automatically.
+          </p>
+        </div>
+        <Button size="xs" disabled={!changed || pending} onClick={() => void save()}>
+          {pending ? <Spinner /> : null} Save and sync
+        </Button>
+      </div>
+      {account.availableCollections.length === 0 ? (
+        <p className="text-xs text-muted-foreground">
+          This account can't see any organization collections. Add it to a collection in Bitwarden,
+          then sync.
+        </p>
+      ) : (
+        <div className="grid gap-1.5">
+          {account.availableCollections.map((collection) => {
+            const checkboxId = `secrets-col-${account.id}-${collection.id}`;
+            const synced = savedById.get(collection.id);
+            const collectionGrant = synced ? forkSecretCollectionGrant(synced) : [];
+            const grantBusy = busy === `collection-grant:${account.id}:${collection.id}`;
+            return (
+              <div
+                key={collection.id}
+                className="flex flex-wrap items-center justify-between gap-2 py-0.5"
+              >
+                <div className="flex min-w-0 items-center gap-2">
+                  <Checkbox
+                    id={checkboxId}
+                    checked={selected.has(collection.id)}
+                    disabled={pending}
+                    onCheckedChange={(checked) => {
+                      const next = new Set(selected);
+                      if (checked) next.add(collection.id);
+                      else next.delete(collection.id);
+                      setDraft([...next]);
+                    }}
+                  />
+                  <Label htmlFor={checkboxId}>{forkSecretCollectionLabel(collection)}</Label>
+                </div>
+                {synced ? (
+                  <ProjectGrantMenu
+                    label={`Projects for ${forkSecretCollectionLabel(collection)}`}
+                    grant={collectionGrant}
+                    projects={projects}
+                    pending={grantBusy}
+                    onChange={(nextGrant) =>
+                      void onUpdateCollection(collection.id, { grant: nextGrant }).then((outcome) =>
+                        setError(outcome.ok ? null : outcome.message),
+                      )
+                    }
+                    onToggleProject={(projectId, granted, allProjectIds) =>
+                      void onUpdateCollection(collection.id, {
+                        projectToggle: { projectId, granted, allProjectIds },
+                      }).then((outcome) => setError(outcome.ok ? null : outcome.message))
+                    }
+                  />
+                ) : selected.has(collection.id) ? (
+                  <span className="text-2xs text-muted-foreground">
+                    Save & sync to assign projects
+                  </span>
+                ) : null}
+              </div>
+            );
+          })}
+        </div>
+      )}
+      <FormError message={error} />
+    </div>
   );
 }
 
@@ -488,19 +1185,33 @@ function TransportNotice({
   );
 }
 
-function CliSetup(props: BitwardenSectionProps) {
-  const { cli } = props.state;
+function CliSetup({
+  state,
+  environmentLabel,
+  busy,
+  onRefresh,
+  onConfigure,
+  onInstall,
+}: {
+  readonly state: ForkSecretsState;
+  readonly environmentLabel: string;
+  readonly busy: string | null;
+  readonly onRefresh: () => void;
+  readonly onConfigure: (input: ForkSecretsConfigureInput) => Promise<Outcome>;
+  readonly onInstall: () => Promise<Outcome>;
+}) {
+  const { cli } = state;
   const [path, setPath] = useState(cli.configuredPath ?? "");
   const [error, setError] = useState<string | null>(null);
-  const unusable = props.state.status === "cli_unusable";
+  const unusable = state.cliStatus === "cli_unusable";
   const canInstall = cli.installVersion !== null && !cli.managed;
   const save = async (event: FormEvent) => {
     event.preventDefault();
-    const outcome = await props.onConfigure({ cliPath: path.trim() === "" ? null : path.trim() });
+    const outcome = await onConfigure({ cliPath: path.trim() === "" ? null : path.trim() });
     setError(outcome.ok ? null : outcome.message);
   };
   const install = async () => {
-    const outcome = await props.onInstall();
+    const outcome = await onInstall();
     setError(outcome.ok ? null : outcome.message);
   };
   return (
@@ -518,23 +1229,22 @@ function CliSetup(props: BitwardenSectionProps) {
       ) : null}
       {canInstall ? (
         <div className="grid justify-items-start gap-2">
-          <Button size="sm" disabled={props.busy !== null} onClick={() => void install()}>
-            {props.busy === "install" ? <Spinner /> : <DownloadIcon />} Install Bitwarden CLI
+          <Button size="sm" disabled={busy !== null} onClick={() => void install()}>
+            {busy === "install" ? <Spinner /> : <DownloadIcon />} Install Bitwarden CLI
           </Button>
           <p className="max-w-md text-xs text-muted-foreground">
             Downloads the official bw {cli.installVersion} from Bitwarden's GitHub releases onto{" "}
-            {props.environmentLabel}, checks it against a pinned SHA-256, and keeps it in T3's data
+            {environmentLabel}, checks it against a pinned SHA-256, and keeps it in T3's data
             folder.
           </p>
         </div>
       ) : null}
-      {/* Only Windows hosts sandbox with Docker, and Homebrew and npm's bw.cmd don't apply there. */}
-      {props.state.status !== "cli_missing" || props.state.sandbox.docker ? null : (
+      {state.cliStatus !== "cli_missing" || state.sandbox.docker ? null : (
         <div className="grid gap-2">
           <p className="text-xs text-muted-foreground">
             {canInstall
               ? "Or install it yourself, then check again:"
-              : `Install the Bitwarden CLI on ${props.environmentLabel}, then check again:`}
+              : `Install the Bitwarden CLI on ${environmentLabel}, then check again:`}
           </p>
           <CopyableCommand command="brew install bitwarden-cli" />
           <CopyableCommand command="npm install -g @bitwarden/cli" />
@@ -552,10 +1262,10 @@ function CliSetup(props: BitwardenSectionProps) {
             value={path}
             onChange={(event) => setPath(event.target.value)}
           />
-          <Button type="submit" size="sm" variant="outline" disabled={props.busy !== null}>
+          <Button type="submit" size="sm" variant="outline" disabled={busy !== null}>
             Use path
           </Button>
-          <Button type="button" size="sm" variant="ghost" onClick={props.onRefresh}>
+          <Button type="button" size="sm" variant="ghost" onClick={onRefresh}>
             <RefreshCwIcon /> Check again
           </Button>
         </div>
@@ -565,155 +1275,25 @@ function CliSetup(props: BitwardenSectionProps) {
   );
 }
 
-function selectedServerUrl(choice: BitwardenServerChoice, selfHostedUrl: string) {
-  return choice === "self-hosted"
-    ? selfHostedUrl.trim()
-    : (BITWARDEN_SERVERS.find((entry) => entry.id === choice)?.url ?? null);
-}
-
-function SignInForm(props: BitwardenSectionProps) {
-  const [server, setServer] = useState<BitwardenServerChoice>(() =>
-    bitwardenServerChoice(props.state.serverUrl),
-  );
-  const [selfHostedUrl, setSelfHostedUrl] = useState(
-    server === "self-hosted" ? (props.state.serverUrl ?? "") : "",
-  );
-  const [error, setError] = useState<string | null>(null);
-
-  const applyServer = async (choice: BitwardenServerChoice, url: string) => {
-    const serverUrl = selectedServerUrl(choice, url);
-    if (serverUrl === "") return;
-    const outcome = await props.onConfigure({ serverUrl });
-    setError(outcome.ok ? null : outcome.message);
-  };
-
-  return (
-    <div className="grid gap-3">
-      <fieldset disabled={props.busy !== null} className="grid min-w-0 gap-3 sm:grid-cols-2">
-        <div className="grid gap-1.5">
-          <Label htmlFor="secrets-server">Server</Label>
-          <Select
-            value={server}
-            onValueChange={(value) => {
-              const choice = BITWARDEN_SERVERS.find((entry) => entry.id === value)?.id;
-              if (choice === undefined) return;
-              setServer(choice);
-              if (choice !== "self-hosted") void applyServer(choice, "");
-            }}
-          >
-            <SelectTrigger id="secrets-server" size="sm">
-              <SelectValue>
-                {BITWARDEN_SERVERS.find((entry) => entry.id === server)?.label}
-              </SelectValue>
-            </SelectTrigger>
-            <SelectPopup>
-              {BITWARDEN_SERVERS.map((entry) => (
-                <SelectItem key={entry.id} value={entry.id}>
-                  {entry.label}
-                </SelectItem>
-              ))}
-            </SelectPopup>
-          </Select>
-        </div>
-        {server === "self-hosted" ? (
-          <div className="grid gap-1.5">
-            <Label htmlFor="secrets-server-url">Server URL</Label>
-            <Input
-              id="secrets-server-url"
-              size="sm"
-              autoComplete="off"
-              spellCheck={false}
-              placeholder="https://vault.example.com"
-              value={selfHostedUrl}
-              onChange={(event) => setSelfHostedUrl(event.target.value)}
-              onBlur={() => void applyServer("self-hosted", selfHostedUrl)}
-            />
-          </div>
-        ) : null}
-      </fieldset>
-      <FormError message={error} />
-      {props.state.loginCommand ? (
-        <div className="grid gap-2">
-          <p className="max-w-md text-xs text-muted-foreground">
-            Run this once in a terminal on {props.environmentLabel} and sign in as the account
-            agents should use. It keeps T3's login separate from your own bw. Then check again and
-            unlock here.
-          </p>
-          <CopyableCommand command={props.state.loginCommand} />
-          <div>
-            <RetryButton onClick={props.onRefresh} />
-          </div>
-        </div>
-      ) : null}
-      <p className="max-w-md text-xs text-muted-foreground">
-        Use a dedicated account that can see only what agents should reach.
-      </p>
-    </div>
-  );
-}
-
-function UnlockForm(props: BitwardenSectionProps) {
-  const [password, setPassword] = useState("");
-  const [error, setError] = useState<string | null>(null);
-  const blocked = props.transportProblem !== null;
-  const pending = props.busy === "unlock";
-  const submit = async (event: FormEvent) => {
-    event.preventDefault();
-    if (blocked || pending || !password) return;
-    const outcome = await props.onUnlock(password);
-    setPassword("");
-    setError(outcome.ok ? null : outcome.message);
-  };
-  return (
-    <form className="grid gap-1.5" onSubmit={(event) => void submit(event)}>
-      <Label htmlFor="secrets-unlock-password">Master password</Label>
-      <div className="flex gap-2">
-        <SecretInput
-          id="secrets-unlock-password"
-          size="sm"
-          value={password}
-          placeholder="Unlock to let agents use secrets"
-          disabled={blocked || pending}
-          onChange={(event) => setPassword(event.target.value)}
-        />
-        <Button type="submit" size="sm" disabled={blocked || pending || !password}>
-          {pending ? <Spinner /> : <LockOpenIcon />} Unlock
-        </Button>
-      </div>
-      <FormError message={error} />
-    </form>
-  );
-}
-
-function KeepUnlockedRow(props: BitwardenSectionProps) {
-  const searchableSetting = useSearchableSetting();
-  const [error, setError] = useState<string | null>(null);
-  return (
-    <SettingsRow
-      {...searchableSetting("fork-secrets-keep-unlocked")}
-      description="Restores the unlock after this server restarts, so scheduled tasks keep working. The session key then sits in T3's data folder, readable by any process running as this user; use a dedicated account."
-      status={error ? <span className="text-destructive">{error}</span> : null}
-      control={
-        <Switch
-          checked={props.state.keepUnlocked}
-          disabled={props.busy !== null}
-          aria-label="Stay unlocked across restarts"
-          onCheckedChange={(keepUnlocked) =>
-            void props
-              .onConfigure({ keepUnlocked })
-              .then((outcome) => setError(outcome.ok ? null : outcome.message))
-          }
-        />
-      }
-    />
-  );
-}
-
-function CliRow(props: BitwardenSectionProps) {
+function CliRow({
+  state,
+  environmentLabel,
+  busy,
+  onRefresh,
+  onConfigure,
+  onInstall,
+}: {
+  readonly state: ForkSecretsState;
+  readonly environmentLabel: string;
+  readonly busy: string | null;
+  readonly onRefresh: () => void;
+  readonly onConfigure: (input: ForkSecretsConfigureInput) => Promise<Outcome>;
+  readonly onInstall: () => Promise<Outcome>;
+}) {
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const { cli } = props.state;
-  if (cli.path === null || props.state.status === "cli_unusable") return null;
+  const { cli } = state;
+  if (cli.path === null || state.cliStatus === "cli_unusable") return null;
   const outdated = cli.managed && cli.installVersion !== null && cli.version !== cli.installVersion;
   const origin = cli.managed
     ? " (installed by T3)"
@@ -731,15 +1311,12 @@ function CliRow(props: BitwardenSectionProps) {
             <Button
               size="xs"
               variant="outline"
-              disabled={props.busy !== null}
+              disabled={busy !== null}
               onClick={() =>
-                void props
-                  .onInstall()
-                  .then((outcome) => setError(outcome.ok ? null : outcome.message))
+                void onInstall().then((outcome) => setError(outcome.ok ? null : outcome.message))
               }
             >
-              {props.busy === "install" ? <Spinner /> : <DownloadIcon />} Update to{" "}
-              {cli.installVersion}
+              {busy === "install" ? <Spinner /> : <DownloadIcon />} Update to {cli.installVersion}
             </Button>
           ) : null}
           <Button size="xs" variant="ghost-muted" onClick={() => setEditing((open) => !open)}>
@@ -750,110 +1327,22 @@ function CliRow(props: BitwardenSectionProps) {
     >
       {editing ? (
         <div className="pb-3">
-          <CliSetup {...props} />
+          <CliSetup
+            state={state}
+            environmentLabel={environmentLabel}
+            busy={busy}
+            onRefresh={onRefresh}
+            onConfigure={onConfigure}
+            onInstall={onInstall}
+          />
         </div>
       ) : null}
     </SettingsRow>
   );
 }
 
-function collectionLabel(collection: ForkSecretsCollection) {
-  return collection.organizationName
-    ? `${collection.organizationName} / ${collection.name}`
-    : collection.name;
-}
-
-function CollectionsSection({
-  state,
-  busy,
-  onSave,
-}: {
-  readonly state: ForkSecretsState;
-  readonly busy: string | null;
-  readonly onSave: (collectionIds: ReadonlyArray<string>) => Promise<Outcome>;
-}) {
-  const searchableSetting = useSearchableSetting();
-  const savedIds = state.selectedCollections.map((collection) => collection.id);
-  const [draft, setDraft] = useState<ReadonlyArray<string> | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const selected = new Set(draft ?? savedIds);
-  const changed =
-    draft !== null &&
-    (draft.length !== savedIds.length || draft.some((id) => !savedIds.includes(id)));
-  const pending = busy === "collections";
-
-  if (state.status !== "ready") {
-    return (
-      <SettingsSection {...searchableSetting("fork-secrets-collections")}>
-        <SettingsRow
-          title="Synced collections"
-          description={
-            state.selectedCollections.length === 0
-              ? "Unlock Bitwarden to choose collections."
-              : `${state.selectedCollections.map(collectionLabel).join(", ")}. Unlock Bitwarden to change them.`
-          }
-        />
-      </SettingsSection>
-    );
-  }
-
-  const save = async () => {
-    const outcome = await onSave([...selected]);
-    if (outcome.ok) setDraft(null);
-    setError(outcome.ok ? null : outcome.message);
-  };
-
-  return (
-    <SettingsSection {...searchableSetting("fork-secrets-collections")}>
-      <SettingsRow
-        title="Synced collections"
-        description="Items in these organization collections become secrets you can grant. Logins share their password, notes their text, and SSH keys their private key."
-        control={
-          <Button size="xs" disabled={!changed || pending} onClick={() => void save()}>
-            {pending ? <Spinner /> : null} Save and sync
-          </Button>
-        }
-      >
-        <div className="grid gap-1 pb-3">
-          {state.availableCollections.length === 0 ? (
-            <p className="text-xs text-muted-foreground">
-              This account can't see any organization collections. Add it to a collection in
-              Bitwarden, then sync.
-            </p>
-          ) : (
-            state.availableCollections.map((collection) => {
-              const id = `secrets-collection-${collection.id}`;
-              return (
-                <div key={collection.id} className="flex items-center gap-2 py-0.5">
-                  <Checkbox
-                    id={id}
-                    checked={selected.has(collection.id)}
-                    disabled={pending}
-                    onCheckedChange={(checked) => {
-                      const next = new Set(selected);
-                      if (checked) next.add(collection.id);
-                      else next.delete(collection.id);
-                      setDraft([...next]);
-                    }}
-                  />
-                  <Label htmlFor={id}>{collectionLabel(collection)}</Label>
-                </div>
-              );
-            })
-          )}
-          <FormError message={error} />
-        </div>
-      </SettingsRow>
-    </SettingsSection>
-  );
-}
-
-interface ProjectOption {
-  readonly id: ProjectId;
-  readonly title: string;
-}
-
 type GrantUpdate = (input: {
+  readonly accountId: string;
   readonly itemId: string;
   readonly alias?: string;
   readonly grant?: ForkSecretItem["grant"];
@@ -864,7 +1353,13 @@ const sameGrant = (left: ForkSecretItem["grant"], right: ForkSecretItem["grant"]
     ? left === right
     : left.length === right.length && left.every((id) => right.includes(id));
 
-const isGranted = (item: ForkSecretItem) => item.grant === "all" || item.grant.length > 0;
+const isGranted = (grant: ForkSecretGrant) => grant === "all" || grant.length > 0;
+
+interface ScopedSecretItem {
+  readonly key: string;
+  readonly account: ForkSecretsAccountState;
+  readonly item: ForkSecretItem;
+}
 
 function SecretsSection({
   state,
@@ -877,29 +1372,39 @@ function SecretsSection({
 }) {
   const searchableSetting = useSearchableSetting();
   const [filter, setFilter] = useState("");
-  // Collapsed until opened: a vault can sync hundreds of items.
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(new Set());
   const [selected, setSelected] = useState<ReadonlySet<string>>(new Set());
   const [bulkPending, setBulkPending] = useState(false);
   const [bulkError, setBulkError] = useState<string | null>(null);
   const filtering = filter.trim() !== "";
-  const groups = groupSecretsByCollection(
-    state.items.filter((item) => matchesSecretQuery(item, filter)),
-    state.selectedCollections,
+  const allProjectIds = projects.map((project) => project.id);
+  const allScoped: ReadonlyArray<ScopedSecretItem> = state.accounts.flatMap((account) =>
+    account.items.map((item) => ({ key: `${account.id}:${item.itemId}`, account, item })),
   );
-  // A filter opens every group with a match.
+  const groups = groupSecretsByAccountCollection(state.accounts, filter);
+  const collisions = findProjectAliasCollisions(state.accounts, allProjectIds);
+  const multiAccount = state.accounts.length > 1;
   const isOpen = (groupId: string) => filtering || expanded.has(groupId);
-  const shown = groups.flatMap((group) => (isOpen(group.id) ? group.items : []));
-  // Only items still synced: one that left its collection drops out of the selection.
-  const selectedItems = state.items.filter((item) => selected.has(item.itemId));
-  const grantedCount = state.items.filter(isGranted).length;
+  const shown = groups.flatMap((group) =>
+    isOpen(group.id)
+      ? group.items.map((item) => ({
+          key: `${group.account.id}:${item.itemId}`,
+          account: group.account,
+          item,
+        }))
+      : [],
+  );
+  const selectedItems = allScoped.filter((entry) => selected.has(entry.key));
+  const grantedCount = allScoped.filter((entry) =>
+    isGranted(effectiveItemGrant(entry.item, entry.account.selectedCollections)),
+  ).length;
 
-  const select = (items: ReadonlyArray<ForkSecretItem>, on: boolean) =>
+  const select = (entries: ReadonlyArray<ScopedSecretItem>, on: boolean) =>
     setSelected((current) => {
       const next = new Set(current);
-      for (const item of items) {
-        if (on) next.add(item.itemId);
-        else next.delete(item.itemId);
+      for (const entry of entries) {
+        if (on) next.add(entry.key);
+        else next.delete(entry.key);
       }
       return next;
     });
@@ -910,10 +1415,14 @@ function SecretsSection({
     setBulkPending(true);
     let failed = 0;
     let lastMessage: string | null = null;
-    for (const item of selectedItems) {
-      const grant = grantFor(item.grant);
-      if (sameGrant(grant, item.grant)) continue;
-      const outcome = await onUpdate({ itemId: item.itemId, grant });
+    for (const entry of selectedItems) {
+      const grant = grantFor(entry.item.grant);
+      if (sameGrant(grant, entry.item.grant)) continue;
+      const outcome = await onUpdate({
+        accountId: entry.account.id,
+        itemId: entry.item.itemId,
+        grant,
+      });
       if (!outcome.ok) {
         failed += 1;
         lastMessage = outcome.message;
@@ -933,7 +1442,7 @@ function SecretsSection({
       {...searchableSetting("fork-secrets-access")}
       title="Secrets"
       headerAction={
-        state.items.length > ITEM_FILTER_THRESHOLD ? (
+        allScoped.length > ITEM_FILTER_THRESHOLD ? (
           <div className="w-48">
             <Input
               size="sm"
@@ -946,7 +1455,7 @@ function SecretsSection({
         ) : null
       }
     >
-      {state.items.length === 0 ? (
+      {allScoped.length === 0 ? (
         <Empty>
           <EmptyHeader>
             <EmptyMedia variant="icon">
@@ -964,7 +1473,7 @@ function SecretsSection({
           <div className="flex min-h-11 flex-wrap items-center gap-x-3 gap-y-2 px-3 py-2 sm:px-4">
             <SelectionCheckbox
               label="Select all shown secrets"
-              items={shown}
+              entries={shown}
               selected={selected}
               disabled={bulkPending}
               onChange={select}
@@ -973,8 +1482,8 @@ function SecretsSection({
               {selectedItems.length > 0
                 ? `${selectedItems.length} selected`
                 : grantedCount === 0
-                  ? "Nothing is granted yet. Grant a secret to the projects whose agents should use it."
-                  : `${grantedCount} of ${state.items.length} granted. Agents use a secret by its alias, which is also its environment variable.`}
+                  ? "Nothing is granted yet. Associate a collection with a project above, or grant individual secrets below."
+                  : `${grantedCount} of ${allScoped.length} granted. Agents use a secret by its alias, which is also its environment variable.`}
             </p>
             {selectedItems.length > 0 ? (
               <div className="flex items-center gap-1.5">
@@ -1001,16 +1510,26 @@ function SecretsSection({
           </div>
           {groups.map((group) => {
             const open = isOpen(group.id);
-            const label = group.collection
-              ? collectionLabel(group.collection)
+            const colLabel = group.collection
+              ? forkSecretCollectionLabel(group.collection)
               : "Not in a synced collection";
-            const granted = group.items.filter(isGranted).length;
+            const label = multiAccount
+              ? `${forkSecretAccountDisplayName(group.account)} · ${colLabel}`
+              : colLabel;
+            const groupEntries = group.items.map((item) => ({
+              key: `${group.account.id}:${item.itemId}`,
+              account: group.account,
+              item,
+            }));
+            const granted = group.items.filter((item) =>
+              isGranted(effectiveItemGrant(item, group.account.selectedCollections)),
+            ).length;
             return (
               <div key={group.id} className="border-t border-border/60">
                 <div className="flex items-center gap-3 px-3 py-2 sm:px-4">
                   <SelectionCheckbox
                     label={`Select all secrets in ${label}`}
-                    items={group.items}
+                    entries={groupEntries}
                     selected={selected}
                     disabled={bulkPending}
                     onChange={select}
@@ -1040,14 +1559,15 @@ function SecretsSection({
                   </button>
                 </div>
                 {open
-                  ? group.items.map((item) => (
+                  ? groupEntries.map((entry) => (
                       <SecretRow
-                        key={item.itemId}
-                        item={item}
-                        items={state.items}
+                        key={entry.key}
+                        account={entry.account}
+                        item={entry.item}
                         projects={projects}
-                        selected={selected.has(item.itemId)}
-                        onSelect={(on) => select([item], on)}
+                        collidingProjectIds={collisions.get(entry.key) ?? []}
+                        selected={selected.has(entry.key)}
+                        onSelect={(on) => select([entry], on)}
                         onUpdate={onUpdate}
                       />
                     ))
@@ -1067,26 +1587,26 @@ function SecretsSection({
 /** Checked when every item is selected, mixed when some are. */
 function SelectionCheckbox({
   label,
-  items,
+  entries,
   selected,
   disabled,
   onChange,
 }: {
   readonly label: string;
-  readonly items: ReadonlyArray<ForkSecretItem>;
+  readonly entries: ReadonlyArray<ScopedSecretItem>;
   readonly selected: ReadonlySet<string>;
   readonly disabled: boolean;
-  readonly onChange: (items: ReadonlyArray<ForkSecretItem>, on: boolean) => void;
+  readonly onChange: (entries: ReadonlyArray<ScopedSecretItem>, on: boolean) => void;
 }) {
-  const count = items.filter((item) => selected.has(item.itemId)).length;
-  const all = items.length > 0 && count === items.length;
+  const count = entries.filter((entry) => selected.has(entry.key)).length;
+  const all = entries.length > 0 && count === entries.length;
   return (
     <Checkbox
       aria-label={label}
       checked={all}
       indeterminate={count > 0 && !all}
-      disabled={disabled || items.length === 0}
-      onCheckedChange={() => onChange(items, !all)}
+      disabled={disabled || entries.length === 0}
+      onCheckedChange={() => onChange(entries, !all)}
     />
   );
 }
@@ -1111,7 +1631,7 @@ function BulkGrantMenu({
       </MenuTrigger>
       <MenuPopup align="end">
         <MenuGroup>
-          <MenuGroupLabel>Add to projects</MenuGroupLabel>
+          <MenuGroupLabel>Add direct grants to projects</MenuGroupLabel>
           {projects.length === 0 ? (
             <MenuItem disabled>No projects on this environment</MenuItem>
           ) : (
@@ -1139,7 +1659,7 @@ function BulkGrantMenu({
           Add to {chosen.length === 1 ? "1 project" : `${chosen.length} projects`}
         </MenuItem>
         <MenuItem onClick={() => onApply(() => "all")}>Grant to all projects</MenuItem>
-        <MenuItem onClick={() => onApply(() => [])}>Remove from every project</MenuItem>
+        <MenuItem onClick={() => onApply(() => [])}>Clear direct project grants</MenuItem>
       </MenuPopup>
     </Menu>
   );
@@ -1155,16 +1675,18 @@ function KindIcon({ kind }: { readonly kind: ForkSecretItem["kind"] }) {
 }
 
 function SecretRow({
+  account,
   item,
-  items,
   projects,
+  collidingProjectIds,
   selected,
   onSelect,
   onUpdate,
 }: {
+  readonly account: ForkSecretsAccountState;
   readonly item: ForkSecretItem;
-  readonly items: ReadonlyArray<ForkSecretItem>;
   readonly projects: ReadonlyArray<ProjectOption>;
+  readonly collidingProjectIds: ReadonlyArray<ProjectId>;
   readonly selected: boolean;
   readonly onSelect: (selected: boolean) => void;
   readonly onUpdate: GrantUpdate;
@@ -1173,14 +1695,16 @@ function SecretRow({
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
   const alias = aliasDraft ?? item.alias;
-  const problem = aliasDraft === null ? null : aliasProblem(aliasDraft, items, item.itemId);
+  const problem = aliasDraft === null ? null : aliasProblem(aliasDraft, account.items, item.itemId);
+  const inherited = inheritedCollectionGrant(item, account.selectedCollections);
+  const effective = effectiveItemGrant(item, account.selectedCollections);
 
   const update = async (input: {
     readonly alias?: string;
     readonly grant?: ForkSecretItem["grant"];
   }) => {
     setPending(true);
-    const outcome = await onUpdate({ itemId: item.itemId, ...input });
+    const outcome = await onUpdate({ accountId: account.id, itemId: item.itemId, ...input });
     setPending(false);
     setError(outcome.ok ? null : outcome.message);
     return outcome;
@@ -1200,6 +1724,10 @@ function SecretRow({
   const titleFor = (projectId: ProjectId) =>
     projects.find((project) => project.id === projectId)?.title ?? null;
   const removed = item.grant === "all" ? [] : item.grant.filter((id) => titleFor(id) === null);
+  const collisionMessage =
+    collidingProjectIds.length === 0
+      ? null
+      : `Duplicate alias in ${collidingProjectIds.map((id) => titleFor(id) ?? "a project").join(", ")}. Rename one so agents know which account to use.`;
 
   return (
     <SettingsRow
@@ -1214,11 +1742,19 @@ function SecretRow({
           <span className="truncate">{item.name}</span>
         </span>
       }
-      description={[KIND_LABELS[item.kind], item.username ? `user ${item.username}` : null]
+      description={[
+        KIND_LABELS[item.kind],
+        item.username ? `user ${item.username}` : null,
+        isGranted(inherited) ? "inherited from collection" : null,
+      ]
         .filter(Boolean)
         .join(" · ")}
       status={
-        problem || error ? <span className="text-destructive">{problem ?? error}</span> : null
+        problem || error ? (
+          <span className="text-destructive">{problem ?? error}</span>
+        ) : collisionMessage ? (
+          <span className="text-warning-foreground">{collisionMessage}</span>
+        ) : null
       }
       control={
         <div className="flex w-full items-center gap-2 @min-[32rem]/settings-row:w-auto">
@@ -1226,7 +1762,7 @@ function SecretRow({
             <Input
               size="sm"
               aria-label={`Alias for ${item.name}`}
-              aria-invalid={problem !== null}
+              aria-invalid={problem !== null || collidingProjectIds.length > 0}
               autoComplete="off"
               spellCheck={false}
               value={alias}
@@ -1239,11 +1775,13 @@ function SecretRow({
               }}
             />
           </div>
-          <AccessMenu
-            item={item}
+          <ProjectGrantMenu
+            label={`Projects that can use ${item.name}`}
+            grant={item.grant}
+            inherited={inherited}
+            effective={effective}
             projects={projects}
             pending={pending}
-            summary={grantSummary(item.grant, titleFor)}
             removedCount={removed.length}
             onChange={(grant) => void update({ grant })}
           />
@@ -1253,30 +1791,47 @@ function SecretRow({
   );
 }
 
-function AccessMenu({
-  item,
+function ProjectGrantMenu({
+  label,
+  grant,
+  inherited,
+  effective,
   projects,
   pending,
-  summary,
-  removedCount,
+  removedCount = 0,
   onChange,
+  onToggleProject,
 }: {
-  readonly item: ForkSecretItem;
+  readonly label: string;
+  readonly grant: ForkSecretGrant;
+  readonly inherited?: ForkSecretGrant;
+  readonly effective?: ForkSecretGrant;
   readonly projects: ReadonlyArray<ProjectOption>;
   readonly pending: boolean;
-  readonly summary: string;
-  readonly removedCount: number;
-  readonly onChange: (grant: ForkSecretItem["grant"]) => void;
+  readonly removedCount?: number;
+  readonly onChange: (grant: ForkSecretGrant) => void;
+  readonly onToggleProject?: (
+    projectId: ProjectId,
+    granted: boolean,
+    allProjectIds: ReadonlyArray<ProjectId>,
+  ) => void;
 }) {
   const allProjectIds = projects.map((project) => project.id);
-  const granted = item.grant === "all" || item.grant.length > 0;
+  const titleFor = (projectId: ProjectId) =>
+    projects.find((project) => project.id === projectId)?.title ?? null;
+  const shownGrant = effective ?? grant;
+  const granted = isGranted(shownGrant);
+  const summary = grantSummary(shownGrant, titleFor);
+  const isInheritedFor = (projectId: ProjectId) =>
+    inherited !== undefined && (inherited === "all" || inherited.includes(projectId));
+
   return (
     <Menu>
       <MenuTrigger
         render={
           <Button size="sm" variant={granted ? "outline" : "ghost-muted"} disabled={pending} />
         }
-        aria-label={`Projects that can use ${item.name}`}
+        aria-label={label}
       >
         {pending ? <Spinner /> : <UsersIcon />}
         {summary}
@@ -1285,11 +1840,16 @@ function AccessMenu({
         <MenuGroup>
           <MenuCheckboxItem
             variant="switch"
-            checked={item.grant === "all"}
+            checked={grant === "all" || inherited === "all"}
+            disabled={inherited === "all" && grant !== "all"}
             closeOnClick={false}
             onCheckedChange={(all) => onChange(all ? "all" : [])}
           >
-            All projects
+            {inherited === "all"
+              ? grant === "all"
+                ? "All projects (direct + via collection)"
+                : "All projects (via collection)"
+              : "All projects"}
           </MenuCheckboxItem>
         </MenuGroup>
         <MenuSeparator />
@@ -1298,32 +1858,38 @@ function AccessMenu({
           {projects.length === 0 ? (
             <MenuItem disabled>No projects on this environment</MenuItem>
           ) : (
-            projects.map((project) => (
-              <MenuCheckboxItem
-                key={project.id}
-                checked={item.grant === "all" || item.grant.includes(project.id)}
-                closeOnClick={false}
-                onCheckedChange={() =>
-                  onChange(toggleProjectGrant(item.grant, project.id, allProjectIds))
-                }
-              >
-                {project.title}
-              </MenuCheckboxItem>
-            ))
+            projects.map((project) => {
+              const viaCollection = isInheritedFor(project.id);
+              const directChecked = grant === "all" || grant.includes(project.id);
+              const itemLabel = viaCollection
+                ? directChecked
+                  ? `${project.title} (direct + via collection)`
+                  : `${project.title} (via collection)`
+                : project.title;
+              return (
+                <MenuCheckboxItem
+                  key={project.id}
+                  checked={directChecked || viaCollection}
+                  disabled={viaCollection && !directChecked}
+                  closeOnClick={false}
+                  onCheckedChange={() => {
+                    if (onToggleProject !== undefined) {
+                      onToggleProject(project.id, !directChecked, allProjectIds);
+                    } else {
+                      onChange(toggleProjectGrant(grant, project.id, allProjectIds));
+                    }
+                  }}
+                >
+                  {itemLabel}
+                </MenuCheckboxItem>
+              );
+            })
           )}
         </MenuGroup>
-        {removedCount > 0 && item.grant !== "all" ? (
+        {removedCount > 0 && grant !== "all" ? (
           <>
             <MenuSeparator />
-            <MenuItem
-              onClick={() =>
-                onChange(
-                  item.grant === "all"
-                    ? "all"
-                    : item.grant.filter((id) => allProjectIds.includes(id)),
-                )
-              }
-            >
+            <MenuItem onClick={() => onChange(grant.filter((id) => allProjectIds.includes(id)))}>
               Remove {removedCount} deleted {removedCount === 1 ? "project" : "projects"}
             </MenuItem>
           </>
@@ -1334,25 +1900,36 @@ function AccessMenu({
 }
 
 const SAVE_OFF = "off";
+const SAVE_AUTO = "auto";
 
 function AgentsSection({
   state,
+  projects,
   busy,
   onConfigure,
+  onSetProjectSaveDestination,
   onInstallSandbox,
   onRefresh,
 }: {
   readonly state: ForkSecretsState;
+  readonly projects: ReadonlyArray<ProjectOption>;
   readonly busy: string | null;
-  readonly onConfigure: BitwardenSectionProps["onConfigure"];
+  readonly onConfigure: (input: ForkSecretsConfigureInput) => Promise<Outcome>;
+  readonly onSetProjectSaveDestination: (
+    projectId: ProjectId,
+    destination: ForkSecretsSaveDestination | null | "auto",
+  ) => Promise<Outcome>;
   readonly onInstallSandbox: () => Promise<Outcome>;
   readonly onRefresh: () => void;
 }) {
   const searchableSetting = useSearchableSetting();
   const [error, setError] = useState<string | null>(null);
-  const destination = state.selectedCollections.find(
-    (collection) => collection.id === state.saveCollectionId,
-  );
+  const choices = saveDestinationChoices(state.accounts);
+  const defaultValue = state.defaultSaveDestination
+    ? encodeSaveDestination(state.defaultSaveDestination)
+    : SAVE_OFF;
+  const defaultChoice = choices.find((choice) => choice.value === defaultValue);
+
   return (
     <SettingsSection title="How agents use secrets">
       <SettingsRow
@@ -1364,8 +1941,8 @@ function AgentsSection({
             command={'PGPASSWORD="$PROD_DB" psql -h db.internal -U app -c "select 1"'}
           />
           <p className="text-xs text-muted-foreground">
-            Locking Bitwarden or removing a grant stops commands that are using it. Every call shows
-            up in the thread, with values replaced by [redacted:ALIAS].
+            Locking an account or removing a collection or secret grant stops commands using it.
+            Every call shows up in the thread, with values replaced by [redacted:ALIAS].
           </p>
         </div>
       </SettingsRow>
@@ -1387,35 +1964,109 @@ function AgentsSection({
       <SettingsRow
         {...searchableSetting("fork-secrets-save")}
         description={
-          state.selectedCollections.length === 0
-            ? "Sync a collection to let agents save secrets with save_secret."
-            : "save_secret stores a new credential, one you type for the agent or one a command creates, as a Bitwarden item in this collection and grants it to the agent's project. The agent never sees the value."
+          choices.length === 0
+            ? "Sync a collection on an account to let agents save new secrets with save_secret."
+            : "Every save_secret opens an approval card to confirm or change the target. Sets the fallback when a project has no collection or override."
         }
         status={error ? <span className="text-destructive">{error}</span> : null}
         control={
           <Select
-            value={destination?.id ?? SAVE_OFF}
-            disabled={busy !== null || state.selectedCollections.length === 0}
-            onValueChange={(value) =>
-              void onConfigure({ saveCollectionId: value === SAVE_OFF ? null : value }).then(
-                (outcome) => setError(outcome.ok ? null : outcome.message),
-              )
-            }
+            value={defaultChoice?.value ?? SAVE_OFF}
+            disabled={busy !== null || choices.length === 0}
+            onValueChange={(value) => {
+              if (value === null) return;
+              const dest = value === SAVE_OFF ? null : decodeSaveDestination(value);
+              void onConfigure({ defaultSaveDestination: dest }).then((outcome) =>
+                setError(outcome.ok ? null : outcome.message),
+              );
+            }}
           >
-            <SelectTrigger size="sm" aria-label="Where agents save new secrets">
-              <SelectValue>{destination ? collectionLabel(destination) : "Don't save"}</SelectValue>
+            <SelectTrigger size="sm" aria-label="Default collection for new secrets">
+              <SelectValue>{defaultChoice ? defaultChoice.fullLabel : "No default"}</SelectValue>
             </SelectTrigger>
             <SelectPopup>
-              <SelectItem value={SAVE_OFF}>Don't save</SelectItem>
-              {state.selectedCollections.map((collection) => (
-                <SelectItem key={collection.id} value={collection.id}>
-                  {collectionLabel(collection)}
+              <SelectItem value={SAVE_OFF}>No default</SelectItem>
+              {choices.map((choice) => (
+                <SelectItem key={choice.value} value={choice.value}>
+                  {choice.fullLabel}
                 </SelectItem>
               ))}
             </SelectPopup>
           </Select>
         }
-      />
+      >
+        {choices.length > 0 && projects.length > 0 ? (
+          <div className="grid gap-1.5 pt-1 pb-3">
+            <p className="text-xs font-medium text-muted-foreground">
+              Default save target by project
+            </p>
+            {projects.map((project) => {
+              const hasOverride = Object.hasOwn(state.projectSaveDestinations, project.id);
+              const override = hasOverride ? state.projectSaveDestinations[project.id] : undefined;
+              const autoChoice = resolveAutoSaveDestination(state, project.id);
+              const currentValue =
+                override === undefined
+                  ? SAVE_AUTO
+                  : override === null
+                    ? SAVE_OFF
+                    : encodeSaveDestination(override);
+              const currentLabel =
+                override === undefined
+                  ? autoChoice
+                    ? `Auto (${autoChoice.fullLabel})`
+                    : "Auto (choose in card)"
+                  : override === null
+                    ? "Don't save"
+                    : (choices.find((c) => c.value === currentValue)?.fullLabel ??
+                      "Auto (choose in card)");
+              return (
+                <div
+                  key={project.id}
+                  className="flex items-center justify-between gap-2 py-0.5 text-xs"
+                >
+                  <span className="truncate text-foreground">{project.title}</span>
+                  <Select
+                    value={currentValue}
+                    disabled={busy !== null}
+                    onValueChange={(value) => {
+                      if (value === null) return;
+                      const next =
+                        value === SAVE_AUTO
+                          ? "auto"
+                          : value === SAVE_OFF
+                            ? null
+                            : decodeSaveDestination(value);
+                      if (next === null && value !== SAVE_OFF) return;
+                      void onSetProjectSaveDestination(project.id, next).then((outcome) =>
+                        setError(outcome.ok ? null : outcome.message),
+                      );
+                    }}
+                  >
+                    <SelectTrigger
+                      size="sm"
+                      aria-label={`Save destination for ${project.title}`}
+                      className="max-w-xs"
+                    >
+                      <SelectValue>{currentLabel}</SelectValue>
+                    </SelectTrigger>
+                    <SelectPopup>
+                      <SelectItem value={SAVE_AUTO}>
+                        {autoChoice ? `Auto (${autoChoice.fullLabel})` : "Auto (choose in card)"}
+                      </SelectItem>
+                      <SelectItem value={SAVE_OFF}>Don't save</SelectItem>
+                      {choices.map((choice) => (
+                        <SelectItem key={choice.value} value={choice.value}>
+                          {choice.fullLabel}
+                        </SelectItem>
+                      ))}
+                    </SelectPopup>
+                  </Select>
+                </div>
+              );
+            })}
+          </div>
+        ) : null}
+      </SettingsRow>
     </SettingsSection>
   );
 }
@@ -1480,7 +2131,7 @@ function SandboxRow({
 }: {
   readonly state: ForkSecretsState;
   readonly busy: string | null;
-  readonly onConfigure: BitwardenSectionProps["onConfigure"];
+  readonly onConfigure: (input: ForkSecretsConfigureInput) => Promise<Outcome>;
   readonly onInstallSandbox: () => Promise<Outcome>;
 }) {
   const searchableSetting = useSearchableSetting();
@@ -1492,7 +2143,6 @@ function SandboxRow({
     sandbox.version !== sandbox.installVersion;
   const installing = busy === "install-sandbox";
   const toggle = async (enabled: boolean) => {
-    // Turning it on installs T3's copy first when this host has no working nono.
     if (enabled && sandbox.path === null) {
       const installed = await onInstallSandbox();
       if (!installed.ok) {

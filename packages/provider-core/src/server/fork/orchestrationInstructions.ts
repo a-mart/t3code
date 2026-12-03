@@ -5,9 +5,9 @@ export const FORK_ORCHESTRATION_SECTIONS: ReadonlyArray<string> = [
 Run every command that needs a secret with \`secure_bash\`, never your own shell or \`request_secret\`'s \`delivery: "file"\`, so its output is filtered.
 
 - A password, token, or key the user keeps in Bitwarden: call \`list_secrets\` for the aliases this project may use, then pass the aliases the command needs to \`secure_bash\`. Each value arrives as an environment variable named after its alias.
-- A value that isn't in Bitwarden: call \`request_secret\` without \`delivery\`, then pass its \`secretRef\` to \`secure_bash\` in \`secretRefs\`. This works even when Bitwarden is locked or not connected.
+- A one-time value that shouldn't be saved to Bitwarden: call \`request_secret\` without \`delivery\`, then pass its \`secretRef\` to \`secure_bash\` in \`secretRefs\`. This works even when Bitwarden is locked or not connected.
 - A sudo password goes the same way, never through \`delivery: "file"\`: in \`secure_bash\`, \`printf '%s\\n' "$PW" | sudo -S -p '' <cmd>\`.
-- To keep a new credential, such as one the user typed or one a command creates, store it with \`save_secret\`.
+- To save a new credential to Bitwarden (either one the user enters or one a command creates), call \`save_secret\` directly instead of calling \`request_secret\` first. T3 opens a Bitwarden save card so the user sees the item details and can confirm or change the target account and collection.
 - Never ask for a secret value in chat, print one, or write one into the workspace.`,
   `### Waiting on background work
 

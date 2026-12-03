@@ -1,7 +1,6 @@
-// T3's own `bw` login lives in <stateDir>/bitwarden-cli: each unlock replaces the login's
-// one session, so sharing a personal login would lock each other out. Secrets reach `bw`
-// only through env vars (--passwordenv, BW_SESSION) or stdin, never arguments, and its
-// stderr is discarded because it can echo item contents.
+// T3 keeps an isolated BITWARDENCLI_APPDATA_DIR per account (default in <stateDir>/bitwarden-cli,
+// added accounts under bitwarden-cli-accounts/<id>) so logins never collide with each other or the
+// user's personal `bw`. Secrets reach `bw` only via env vars or stdin; stderr is discarded.
 import {
   ForkSecretsError,
   type ForkSecretKind,
@@ -28,12 +27,14 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as ServerConfig from "../../config.ts";
 import * as ManagedBinary from "../managedBinary.ts";
 import { collectBounded } from "./boundedOutput.ts";
+import { DEFAULT_ACCOUNT_ID } from "./SecretsState.ts";
 
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const LOCAL_TIMEOUT = Duration.seconds(30);
 // Sign-in and sync talk to the Bitwarden server.
 const NETWORK_TIMEOUT = Duration.seconds(90);
 const ID_PATTERN = /^[0-9a-fA-F-]{16,128}$/;
+const ACCOUNT_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
 const VERSION_PATTERN = /^\d{4}\.\d{1,2}\.\d+(?:[-+.][0-9A-Za-z.-]+)?$/;
 const MAX_TEXT_LENGTH = 1024;
 const SYSTEM_DIRECTORIES = ["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/snap/bin"];
@@ -126,6 +127,8 @@ export interface BitwardenItem {
 export interface BitwardenSecret {
   readonly kind: ForkSecretKind;
   readonly value: Redacted.Redacted<string>;
+  /** Live collection ids from `bw get item`, used to verify inherited grants against fresh membership. */
+  readonly collectionIds?: ReadonlyArray<string>;
 }
 
 export type BitwardenSession = Redacted.Redacted<string>;
@@ -133,7 +136,14 @@ export type BitwardenSession = Redacted.Redacted<string>;
 export class BitwardenCli extends Context.Service<
   BitwardenCli,
   {
+    /** Legacy default data directory (`<stateDir>/bitwarden-cli`). */
     readonly dataDirectory: string;
+    /** Isolated `BITWARDENCLI_APPDATA_DIR` for a configured account id. */
+    readonly dataDirectoryForAccount: (accountId: string) => string;
+    /** Deletes an account's fork-owned data directory; refuses paths outside T3's Bitwarden folders. */
+    readonly removeAccountDataDirectory: (
+      accountId: string,
+    ) => Effect.Effect<void, ForkSecretsError>;
     /** The version `install` provides on this host; null where T3 can't install one. */
     readonly installVersion: string | null;
     readonly resolve: (configuredPath: string | null) => Effect.Effect<BitwardenCliResolution>;
@@ -142,41 +152,56 @@ export class BitwardenCli extends Context.Service<
     readonly status: (
       cli: BitwardenExecutable,
       session: BitwardenSession | null,
+      dataDirectory: string,
     ) => Effect.Effect<BitwardenAccountStatus, ForkSecretsError>;
     readonly configServer: (
       cli: BitwardenExecutable,
       serverUrl: string,
+      dataDirectory: string,
     ) => Effect.Effect<void, ForkSecretsError>;
     readonly unlock: (
       cli: BitwardenExecutable,
       password: Redacted.Redacted<string>,
+      dataDirectory: string,
     ) => Effect.Effect<BitwardenSession, ForkSecretsError>;
     readonly lock: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
+      dataDirectory: string,
     ) => Effect.Effect<void, ForkSecretsError>;
-    readonly logout: (cli: BitwardenExecutable) => Effect.Effect<void, ForkSecretsError>;
+    readonly logout: (
+      cli: BitwardenExecutable,
+      dataDirectory: string,
+    ) => Effect.Effect<void, ForkSecretsError>;
     readonly sync: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
+      dataDirectory: string,
     ) => Effect.Effect<void, ForkSecretsError>;
     readonly listOrganizations: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
+      dataDirectory: string,
     ) => Effect.Effect<ReadonlyArray<BitwardenOrganization>, ForkSecretsError>;
     readonly listCollections: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
+      dataDirectory: string,
     ) => Effect.Effect<ReadonlyArray<BitwardenCollection>, ForkSecretsError>;
     readonly listItems: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
       collectionIds: ReadonlyArray<string>,
+      dataDirectory: string,
     ) => Effect.Effect<ReadonlyArray<BitwardenItem>, ForkSecretsError>;
     readonly getSecret: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
-      input: { readonly itemId: string; readonly allowedCollectionIds: ReadonlyArray<string> },
+      input: {
+        readonly itemId: string;
+        readonly allowedCollectionIds: ReadonlyArray<string>;
+        readonly dataDirectory: string;
+      },
     ) => Effect.Effect<BitwardenSecret, ForkSecretsError>;
     /** Creates a login or secure note in an organization collection and returns its id. */
     readonly createItem: (
@@ -189,6 +214,7 @@ export class BitwardenCli extends Context.Service<
         readonly value: Redacted.Redacted<string>;
         readonly organizationId: string;
         readonly collectionId: string;
+        readonly dataDirectory: string;
       },
     ) => Effect.Effect<string, ForkSecretsError>;
   }
@@ -259,18 +285,54 @@ const make = Effect.gen(function* () {
   // npm's `bw.cmd` needs a shell to start, so Windows looks for `bw.exe` only.
   const executableName = windows ? "bw.exe" : "bw";
   const dataDirectory = path.join(config.stateDir, "bitwarden-cli");
+  const accountsBaseDirectory = path.join(config.stateDir, "bitwarden-cli-accounts");
   const managedPath = path.join(config.stateDir, "fork", "bin", executableName);
   const release =
     (yield* ManagedCliReleaseOverride) ??
     OFFICIAL_RELEASES[`${platform}-${yield* HostProcess.Architecture}`] ??
     null;
-  // One `bw` at a time: concurrent runs race on the CLI's data file.
-  const serial = yield* Semaphore.make(1);
+  // One `bw` at a time per data directory: concurrent runs race on that account's data.json.
+  const directoryLocks = new Map<string, Semaphore.Semaphore>();
+  const probeLock = yield* Semaphore.make(1);
   const versions = yield* Ref.make(
     new Map<string, { readonly identity: string; readonly version: string }>(),
   );
 
+  const lockForDirectory = (dir: string) => {
+    let lock = directoryLocks.get(dir);
+    if (lock === undefined) {
+      lock = Semaphore.makeUnsafe(1);
+      directoryLocks.set(dir, lock);
+    }
+    return lock;
+  };
+
+  const dataDirectoryForAccount = (accountId: string): string => {
+    if (accountId === DEFAULT_ACCOUNT_ID) return dataDirectory;
+    if (!ACCOUNT_ID_PATTERN.test(accountId)) {
+      throw new Error(`Invalid Bitwarden account id: ${accountId}`);
+    }
+    return path.join(accountsBaseDirectory, accountId);
+  };
+
+  const removeAccountDataDirectory = (accountId: string) => {
+    const dir =
+      accountId === DEFAULT_ACCOUNT_ID
+        ? dataDirectory
+        : ACCOUNT_ID_PATTERN.test(accountId)
+          ? path.join(accountsBaseDirectory, accountId)
+          : null;
+    if (dir === null) return Effect.void;
+    return lockForDirectory(dir).withPermits(1)(
+      fileSystem.remove(dir, { recursive: true, force: true }).pipe(
+        Effect.andThen(Effect.sync(() => void directoryLocks.delete(dir))),
+        Effect.mapError(() => failure("persist_failed")),
+      ),
+    );
+  };
+
   const environment = Effect.fn("BitwardenCli.environment")(function* (
+    dir: string,
     extra: Readonly<Record<string, string>>,
   ) {
     const host = yield* HostProcess.Environment;
@@ -281,13 +343,14 @@ const make = Effect.gen(function* () {
       }
       base[name] = value;
     }
-    return { ...base, BITWARDENCLI_APPDATA_DIR: dataDirectory, ...extra };
+    return { ...base, BITWARDENCLI_APPDATA_DIR: dir, ...extra };
   });
 
-  const ensureDataDirectory = fileSystem.makeDirectory(dataDirectory, { recursive: true }).pipe(
-    Effect.andThen(fileSystem.chmod(dataDirectory, 0o700)),
-    Effect.mapError(() => failure("persist_failed")),
-  );
+  const ensureDataDirectory = (dir: string) =>
+    fileSystem.makeDirectory(dir, { recursive: true }).pipe(
+      Effect.andThen(fileSystem.chmod(dir, 0o700)),
+      Effect.mapError(() => failure("persist_failed")),
+    );
 
   const spawnCollect = (
     executable: string,
@@ -326,40 +389,42 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const invoke = Effect.fn("BitwardenCli.invoke")(
-    function* (
-      cli: BitwardenExecutable,
-      args: ReadonlyArray<string>,
-      options: {
-        readonly onFailure: ForkSecretsFailureReason;
-        readonly session?: BitwardenSession | null;
-        readonly env?: Readonly<Record<string, string>>;
-        readonly stdin?: Uint8Array;
-        readonly timeout?: Duration.Duration;
-      },
-    ) {
-      yield* ensureDataDirectory;
-      const env = yield* environment({
-        ...(options.session ? { BW_SESSION: Redacted.value(options.session) } : {}),
-        ...options.env,
-      });
-      const result = yield* spawnCollect(
-        cli.path,
-        ["--nointeraction", ...args],
-        env,
-        options.timeout ?? LOCAL_TIMEOUT,
-        options.stdin,
-      );
-      if (result.stdout.overflow) return yield* failure("bad_response");
-      if (result.exitCode !== 0) return yield* failure(options.onFailure);
-      return result.stdout.bytes;
+  const invoke = Effect.fn("BitwardenCli.invoke")(function* (
+    cli: BitwardenExecutable,
+    args: ReadonlyArray<string>,
+    options: {
+      readonly dataDirectory: string;
+      readonly onFailure: ForkSecretsFailureReason;
+      readonly session?: BitwardenSession | null;
+      readonly env?: Readonly<Record<string, string>>;
+      readonly stdin?: Uint8Array;
+      readonly timeout?: Duration.Duration;
     },
-    (effect) => serial.withPermits(1)(effect),
-  );
+  ) {
+    return yield* lockForDirectory(options.dataDirectory).withPermits(1)(
+      Effect.gen(function* () {
+        yield* ensureDataDirectory(options.dataDirectory);
+        const env = yield* environment(options.dataDirectory, {
+          ...(options.session ? { BW_SESSION: Redacted.value(options.session) } : {}),
+          ...options.env,
+        });
+        const result = yield* spawnCollect(
+          cli.path,
+          ["--nointeraction", ...args],
+          env,
+          options.timeout ?? LOCAL_TIMEOUT,
+          options.stdin,
+        );
+        if (result.stdout.overflow) return yield* failure("bad_response");
+        if (result.exitCode !== 0) return yield* failure(options.onFailure);
+        return result.stdout.bytes;
+      }),
+    );
+  });
 
   const probeVersion = Effect.fn("BitwardenCli.probeVersion")(
     function* (executable: string) {
-      const env = yield* environment({});
+      const env = yield* environment(dataDirectory, {});
       const result = yield* spawnCollect(executable, ["--version"], env, Duration.seconds(15)).pipe(
         Effect.option,
       );
@@ -367,7 +432,7 @@ const make = Effect.gen(function* () {
       const version = new TextDecoder().decode(result.value.stdout.bytes).trim();
       return VERSION_PATTERN.test(version) ? version : null;
     },
-    (effect) => serial.withPermits(1)(effect),
+    (effect) => probeLock.withPermits(1)(effect),
   );
 
   const inspect = Effect.fn("BitwardenCli.inspect")(function* (candidate: string) {
@@ -423,9 +488,13 @@ const make = Effect.gen(function* () {
   });
 
   const status: BitwardenCli["Service"]["status"] = Effect.fn("BitwardenCli.status")(
-    function* (cli, session) {
+    function* (cli, session, dir) {
       const record = yield* parseRecord(
-        yield* invoke(cli, ["status"], { onFailure: "cli_failed", session }),
+        yield* invoke(cli, ["status"], {
+          dataDirectory: dir,
+          onFailure: "cli_failed",
+          session,
+        }),
       );
       const state =
         record.status === "unauthenticated" ||
@@ -443,12 +512,13 @@ const make = Effect.gen(function* () {
   );
 
   const unlock: BitwardenCli["Service"]["unlock"] = Effect.fn("BitwardenCli.unlock")(
-    function* (cli, password) {
+    function* (cli, password, dir) {
       if (Redacted.value(password).length === 0) return yield* failure("unlock_failed");
       const variable = `T3_BW_PASSWORD_${(yield* random.uuidV4())
         .replaceAll("-", "")
         .toUpperCase()}`;
       const output = yield* invoke(cli, ["unlock", "--raw", "--passwordenv", variable], {
+        dataDirectory: dir,
         onFailure: "unlock_failed",
         env: { [variable]: Redacted.value(password) },
       });
@@ -461,12 +531,13 @@ const make = Effect.gen(function* () {
   );
 
   const listItems: BitwardenCli["Service"]["listItems"] = Effect.fn("BitwardenCli.listItems")(
-    function* (cli, session, collectionIds) {
+    function* (cli, session, collectionIds, dir) {
       const wanted = new Set(collectionIds);
       const items = new Map<string, BitwardenItem>();
       for (const collectionId of wanted) {
         const entries = yield* parseArray(
           yield* invoke(cli, ["list", "items", "--collectionid", collectionId], {
+            dataDirectory: dir,
             onFailure: "locked",
             session,
           }),
@@ -498,7 +569,11 @@ const make = Effect.gen(function* () {
     function* (cli, session, input) {
       if (!ID_PATTERN.test(input.itemId)) return yield* failure("item_not_found");
       const record = yield* parseRecord(
-        yield* invoke(cli, ["get", "item", input.itemId], { onFailure: "locked", session }),
+        yield* invoke(cli, ["get", "item", input.itemId], {
+          dataDirectory: input.dataDirectory,
+          onFailure: "locked",
+          session,
+        }),
       );
       const collectionIds = yield* providerIds(record.collectionIds);
       if (!collectionIds.some((id) => input.allowedCollectionIds.includes(id))) {
@@ -513,7 +588,7 @@ const make = Effect.gen(function* () {
             ? record.notes
             : asRecord(record.sshKey)?.privateKey;
       if (typeof raw !== "string" || raw.length === 0) return yield* failure("item_empty");
-      return { kind, value: Redacted.make(raw) };
+      return { kind, value: Redacted.make(raw), collectionIds };
     },
   );
 
@@ -536,26 +611,40 @@ const make = Effect.gen(function* () {
 
   return BitwardenCli.of({
     dataDirectory,
+    dataDirectoryForAccount,
+    removeAccountDataDirectory,
     installVersion: release?.version ?? null,
     resolve,
     install,
     status,
-    configServer: Effect.fn("BitwardenCli.configServer")(function* (cli, serverUrl) {
-      yield* invoke(cli, ["config", "server", serverUrl], { onFailure: "cli_failed" });
+    configServer: Effect.fn("BitwardenCli.configServer")(function* (cli, serverUrl, dir) {
+      yield* invoke(cli, ["config", "server", serverUrl], {
+        dataDirectory: dir,
+        onFailure: "cli_failed",
+      });
     }),
     unlock,
-    lock: Effect.fn("BitwardenCli.lock")(function* (cli, session) {
-      yield* invoke(cli, ["lock"], { onFailure: "cli_failed", session });
+    lock: Effect.fn("BitwardenCli.lock")(function* (cli, session, dir) {
+      yield* invoke(cli, ["lock"], { dataDirectory: dir, onFailure: "cli_failed", session });
     }),
-    logout: Effect.fn("BitwardenCli.logout")(function* (cli) {
-      yield* invoke(cli, ["logout"], { onFailure: "cli_failed" });
+    logout: Effect.fn("BitwardenCli.logout")(function* (cli, dir) {
+      yield* invoke(cli, ["logout"], { dataDirectory: dir, onFailure: "cli_failed" });
     }),
-    sync: Effect.fn("BitwardenCli.sync")(function* (cli, session) {
-      yield* invoke(cli, ["sync"], { onFailure: "cli_failed", session, timeout: NETWORK_TIMEOUT });
+    sync: Effect.fn("BitwardenCli.sync")(function* (cli, session, dir) {
+      yield* invoke(cli, ["sync"], {
+        dataDirectory: dir,
+        onFailure: "cli_failed",
+        session,
+        timeout: NETWORK_TIMEOUT,
+      });
     }),
-    listOrganizations: Effect.fn("BitwardenCli.listOrganizations")(function* (cli, session) {
+    listOrganizations: Effect.fn("BitwardenCli.listOrganizations")(function* (cli, session, dir) {
       const entries = yield* parseArray(
-        yield* invoke(cli, ["list", "organizations"], { onFailure: "locked", session }),
+        yield* invoke(cli, ["list", "organizations"], {
+          dataDirectory: dir,
+          onFailure: "locked",
+          session,
+        }),
       );
       return yield* Effect.forEach(entries, (entry) => {
         const record = asRecord(entry);
@@ -566,9 +655,13 @@ const make = Effect.gen(function* () {
             );
       });
     }),
-    listCollections: Effect.fn("BitwardenCli.listCollections")(function* (cli, session) {
+    listCollections: Effect.fn("BitwardenCli.listCollections")(function* (cli, session, dir) {
       const entries = yield* parseArray(
-        yield* invoke(cli, ["list", "collections"], { onFailure: "locked", session }),
+        yield* invoke(cli, ["list", "collections"], {
+          dataDirectory: dir,
+          onFailure: "locked",
+          session,
+        }),
       );
       const collections = yield* Effect.forEach(entries, (entry) => {
         const record = asRecord(entry);
@@ -602,6 +695,7 @@ const make = Effect.gen(function* () {
       const encoded = Buffer.from(encodeJson(item), "utf8").toString("base64");
       const record = yield* parseRecord(
         yield* invoke(cli, ["create", "item"], {
+          dataDirectory: input.dataDirectory,
           onFailure: "save_failed",
           session,
           stdin: new TextEncoder().encode(encoded),

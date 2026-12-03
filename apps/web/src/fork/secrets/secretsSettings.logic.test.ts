@@ -6,7 +6,13 @@ import {
   type ConnectionRoute,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
-import { EnvironmentId, ProjectId, type ForkSecretItem } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  type ForkSecretItem,
+  type ForkSecretsAccountState,
+  type ForkSecretsState,
+} from "@t3tools/contracts";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -14,9 +20,12 @@ import {
   addProjectsToGrant,
   aliasProblem,
   bitwardenServerChoice,
+  effectiveItemGrant,
+  findProjectAliasCollisions,
   grantSummary,
-  groupSecretsByCollection,
+  groupSecretsByAccountCollection,
   matchesSecretQuery,
+  resolveAutoSaveDestination,
   serverHost,
   toggleProjectGrant,
   unlockTransportProblem,
@@ -133,7 +142,7 @@ describe("secrets settings helpers", () => {
     const items = [item("a", "PROD_DB"), item("b", "DEPLOY_TOKEN")];
     expect(aliasProblem("PROD_DB", items, "a")).toBeNull();
     expect(aliasProblem("DEPLOY_TOKEN", items, "a")).toBe(
-      "Another secret already uses that alias.",
+      "Another secret in this account already uses that alias.",
     );
     expect(aliasProblem("PATH", items, "a")).toContain("reserved");
     expect(aliasProblem("", items, "a")).toBe("Enter an alias.");
@@ -150,37 +159,125 @@ describe("secrets settings helpers", () => {
   });
 });
 
-describe("groupSecretsByCollection", () => {
-  const collection = (id: string, name: string) => ({
+describe("multi-account grouping, inheritance, collisions, and auto save destination", () => {
+  const projectA = ProjectId.make("project-a");
+  const projectB = ProjectId.make("project-b");
+
+  const account = (
+    id: string,
+    label: string,
+    collections: ForkSecretsAccountState["selectedCollections"],
+    items: ForkSecretsAccountState["items"],
+  ): ForkSecretsAccountState => ({
     id,
-    organizationId: "org",
-    organizationName: "Acme",
-    name,
+    label,
+    status: "ready",
+    email: `${id}@example.com`,
+    serverUrl: null,
+    loginCommand: null,
+    availableCollections: collections,
+    selectedCollections: collections,
+    items,
+    lastSyncedAt: null,
+    keepUnlocked: false,
   });
-  const item = (itemId: string, collectionIds: ReadonlyArray<string>): ForkSecretItem => ({
+
+  const item = (
+    itemId: string,
+    alias: string,
+    collectionIds: ReadonlyArray<string>,
+    grant: ForkSecretItem["grant"] = [],
+  ): ForkSecretItem => ({
     itemId,
     name: itemId,
     kind: "login",
     username: null,
     collectionIds,
-    alias: itemId.toUpperCase(),
-    grant: [],
+    alias,
+    grant,
   });
 
-  it("lists each item once, under its first synced collection, in the collections' order", () => {
-    const groups = groupSecretsByCollection(
-      [item("a", ["infra"]), item("b", ["billing", "infra"]), item("c", ["gone"])],
+  it("groups items once per account under their first synced collection", () => {
+    const acc = account(
+      "acc-1",
+      "Work",
       [
-        collection("billing", "Billing"),
-        collection("infra", "Infra"),
-        collection("empty", "Empty"),
+        { id: "billing", organizationId: "org", organizationName: "Acme", name: "Billing" },
+        { id: "infra", organizationId: "org", organizationName: "Acme", name: "Infra" },
+        { id: "empty", organizationId: "org", organizationName: "Acme", name: "Empty" },
       ],
+      [item("a", "A", ["infra"]), item("b", "B", ["billing", "infra"]), item("c", "C", ["gone"])],
     );
+    const groups = groupSecretsByAccountCollection([acc], "");
     expect(groups.map((group) => [group.id, group.items.map((entry) => entry.itemId)])).toEqual([
-      ["billing", ["b"]],
-      ["infra", ["a"]],
-      ["other", ["c"]],
+      ["acc-1:billing", ["b"]],
+      ["acc-1:infra", ["a"]],
+      ["acc-1:other", ["c"]],
     ]);
+  });
+
+  it("combines direct grants and collection grants and detects cross-account alias collisions per project", () => {
+    const colA = {
+      id: "col-a",
+      organizationId: "org-a",
+      organizationName: "Org A",
+      name: "Infra",
+      grant: [projectA] as ReadonlyArray<ProjectId>,
+    };
+    const colB = {
+      id: "col-b",
+      organizationId: "org-b",
+      organizationName: "Org B",
+      name: "Prod",
+      grant: [projectA, projectB] as ReadonlyArray<ProjectId>,
+    };
+    const accA = account("acc-a", "Org A", [colA], [item("db-a", "PROD_DB", ["col-a"])]);
+    const accB = account("acc-b", "Org B", [colB], [item("db-b", "PROD_DB", ["col-b"])]);
+
+    expect(effectiveItemGrant(accA.items[0]!, accA.selectedCollections)).toEqual([projectA]);
+    const collisions = findProjectAliasCollisions([accA, accB], [projectA, projectB]);
+    expect(collisions.get("acc-a:db-a")).toEqual([projectA]);
+    expect(collisions.get("acc-b:db-b")).toEqual([projectA]);
+  });
+
+  it("resolves auto save destination from a project's associated collection before host default", () => {
+    const colA = {
+      id: "col-a",
+      organizationId: "org-a",
+      organizationName: "Org A",
+      name: "Alpha",
+      grant: [projectA] as ReadonlyArray<ProjectId>,
+    };
+    const colB = {
+      id: "col-b",
+      organizationId: "org-b",
+      organizationName: "Org B",
+      name: "Shared",
+    };
+    const fullState: ForkSecretsState = {
+      cliStatus: "ready",
+      cli: {
+        path: "/usr/local/bin/bw",
+        version: "2026.10.0",
+        configuredPath: null,
+        managed: false,
+        installVersion: "2026.10.0",
+      },
+      accounts: [account("acc-a", "Org A", [colA], []), account("acc-b", "Org B", [colB], [])],
+      defaultSaveDestination: { accountId: "acc-b", collectionId: "col-b" },
+      projectSaveDestinations: {},
+      secureCommandsSupported: true,
+      sandbox: { enabled: false, path: null, version: null, managed: false, installVersion: null },
+    };
+
+    expect(resolveAutoSaveDestination(fullState, projectA)).toMatchObject({
+      accountId: "acc-a",
+      collectionId: "col-a",
+    });
+    expect(resolveAutoSaveDestination(fullState, projectB)).toMatchObject({
+      accountId: "acc-b",
+      collectionId: "col-b",
+    });
   });
 });
 

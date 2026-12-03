@@ -1,28 +1,153 @@
 import {
+  CommandId,
   FORK_WS_METHODS,
+  isForkSecretSaveTurnItemId,
+  SecretRequestError,
   type ForkHubFinishLoginInput,
   type ForkHubStartLoginInput,
   type ForkHubStatusInput,
+  type ForkSecretsAccountIdInput,
+  type ForkSecretsAddAccountInput,
+  type ForkSecretsAnswerSaveInput,
   type ForkSecretsConfigureInput,
   type ForkSecretsError,
+  type ForkSecretsGetPendingSaveInput,
   type ForkSecretsSetCollectionsInput,
+  type ForkSecretsSetProjectSaveDestinationInput,
   type ForkSecretsUnlockInput,
+  type ForkSecretsUpdateAccountInput,
+  type ForkSecretsUpdateCollectionInput,
   type ForkSecretsUpdateItemInput,
   type ForkSideChatPromoteInput,
   type ForkSkillsConfigureInput,
   type ForkSkillsDeleteInput,
   type ForkSkillsError,
   type ForkSkillsReadInput,
+  type SecretRequestAnswerInput,
+  type ThreadId,
+  type TurnItemId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { FetchHttpClient, HttpClient } from "effect/http";
 
+import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as HubApi from "./hub/hubApi.ts";
 import * as SecretsService from "./secrets/SecretsService.ts";
 import * as SideChatPromotion from "./sideChat/SideChatPromotion.ts";
 import * as SkillsService from "./skills/SkillsService.ts";
+
+const recordSaveCardOutcome = Effect.fn("ForkWs.recordSaveCardOutcome")(function* (
+  threadManagement: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
+  threadId: ThreadId,
+  turnItemId: TurnItemId,
+  result: {
+    readonly status: "saved" | "declined";
+    readonly alias: string | null;
+    readonly accountLabel: string | null;
+    readonly collectionLabel: string | null;
+  },
+) {
+  if (Option.isNone(threadManagement)) return;
+  const threads = threadManagement.value;
+  yield* Effect.gen(function* () {
+    const records = yield* threads.getThreadRecords(threadId, ["turnItems"], {
+      turnItemTypes: ["secret_request"],
+      messageRoles: [],
+    });
+    const item = records.turnItems.find((candidate) => candidate.id === turnItemId);
+    if (
+      item?.type !== "secret_request" ||
+      item.secretStatus !== "pending" ||
+      item.runId === null ||
+      item.nodeId === null
+    ) {
+      return;
+    }
+    const reason =
+      result.status === "saved" && result.accountLabel !== null && result.collectionLabel !== null
+        ? `Saved to Bitwarden (${result.accountLabel} · ${result.collectionLabel})${result.alias ? ` as ${result.alias}` : ""}`
+        : item.reason;
+    yield* threads.dispatch({
+      type: "secret_request.record",
+      commandId: CommandId.make(`fork-secret-save:${item.id}:${result.status}`),
+      threadId,
+      runId: item.runId,
+      nodeId: item.nodeId,
+      turnItemId: item.id,
+      label: item.label,
+      reason,
+      ...(item.url === undefined ? {} : { url: item.url }),
+      ...(item.placeholder === undefined ? {} : { placeholder: item.placeholder }),
+      secretStatus: result.status,
+    });
+  }).pipe(
+    Effect.catch(() => Effect.logWarning("Could not update Bitwarden save card status in thread")),
+  );
+});
+
+const toSecretRequestError = (error: ForkSecretsError): SecretRequestError =>
+  new SecretRequestError({
+    reason: error.reason === "pending_save_not_found" ? "agent_stopped" : "store_failed",
+  });
+
+/** Routes upstream `secrets.answerRequest` calls on fork save cards through Bitwarden save approval. */
+export const makeAnswerSecretRequest = Effect.gen(function* () {
+  const service = yield* Effect.serviceOption(SecretsService.SecretsService);
+  const threadManagement = yield* Effect.serviceOption(
+    ThreadManagementService.ThreadManagementService,
+  );
+  return (
+    input: SecretRequestAnswerInput,
+    fallback: Effect.Effect<void, SecretRequestError>,
+  ): Effect.Effect<void, SecretRequestError> => {
+    if (!isForkSecretSaveTurnItemId(input.turnItemId)) return fallback;
+    if (Option.isNone(service)) {
+      return Effect.fail(new SecretRequestError({ reason: "not_found" }));
+    }
+    const secrets = service.value;
+    return Effect.gen(function* () {
+      const pending = yield* secrets.getPendingSave({
+        threadId: input.threadId,
+        turnItemId: input.turnItemId,
+      });
+      if (pending === null) {
+        return yield* new SecretRequestError({ reason: "not_found" });
+      }
+      if (input.answer.type === "decline") {
+        const result = yield* secrets
+          .answerPendingSave({
+            threadId: input.threadId,
+            turnItemId: input.turnItemId,
+            answer: { type: "decline" },
+          })
+          .pipe(Effect.mapError(toSecretRequestError));
+        yield* recordSaveCardOutcome(threadManagement, input.threadId, input.turnItemId, result);
+        return;
+      }
+      if (input.answer.type !== "save" || !("secret" in input.answer)) {
+        return yield* new SecretRequestError({ reason: "fields_mismatch" });
+      }
+      if (pending.defaultDestination === null) {
+        return yield* new SecretRequestError({ reason: "store_failed" });
+      }
+      const result = yield* secrets
+        .answerPendingSave({
+          threadId: input.threadId,
+          turnItemId: input.turnItemId,
+          answer: {
+            type: "save",
+            accountId: pending.defaultDestination.accountId,
+            collectionId: pending.defaultDestination.collectionId,
+            ...(pending.mode === "input" ? { secret: input.answer.secret } : {}),
+          },
+        })
+        .pipe(Effect.mapError(toSecretRequestError));
+      yield* recordSaveCardOutcome(threadManagement, input.threadId, input.turnItemId, result);
+    });
+  };
+});
 
 /** Fork WebSocket handlers, spread into the handler object in `ws.ts`. */
 export const handlers = Effect.gen(function* () {
@@ -30,6 +155,9 @@ export const handlers = Effect.gen(function* () {
   // services. `server.ts` always provides it.
   const service = yield* Effect.serviceOption(SecretsService.SecretsService);
   const skillsService = yield* Effect.serviceOption(SkillsService.SkillsService);
+  const threadManagement = yield* Effect.serviceOption(
+    ThreadManagementService.ThreadManagementService,
+  );
   const usageLimitSources = yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources);
   const sideChatPromotion = yield* Effect.serviceOption(SideChatPromotion.SideChatPromotion);
   const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
@@ -52,6 +180,7 @@ export const handlers = Effect.gen(function* () {
       onNone: () => Effect.die(new Error("The skills service isn't running on this server.")),
       onSome: run,
     });
+
   return {
     [FORK_WS_METHODS.sideChatPromote]: (input: ForkSideChatPromoteInput) =>
       Option.match(sideChatPromotion, {
@@ -68,17 +197,43 @@ export const handlers = Effect.gen(function* () {
     [FORK_WS_METHODS.secretsGetState]: () => secrets((s) => s.getState),
     [FORK_WS_METHODS.secretsConfigure]: (input: ForkSecretsConfigureInput) =>
       secrets((s) => s.configure(input)),
+    [FORK_WS_METHODS.secretsAddAccount]: (input: ForkSecretsAddAccountInput) =>
+      secrets((s) => s.addAccount(input)),
+    [FORK_WS_METHODS.secretsUpdateAccount]: (input: ForkSecretsUpdateAccountInput) =>
+      secrets((s) => s.updateAccount(input)),
+    [FORK_WS_METHODS.secretsRemoveAccount]: (input: ForkSecretsAccountIdInput) =>
+      secrets((s) => s.removeAccount(input)),
     [FORK_WS_METHODS.secretsUnlock]: (input: ForkSecretsUnlockInput) =>
       secrets((s) => s.unlock(input)),
-    [FORK_WS_METHODS.secretsLock]: () => secrets((s) => s.lock),
-    [FORK_WS_METHODS.secretsLogout]: () => secrets((s) => s.logout),
-    [FORK_WS_METHODS.secretsSync]: () => secrets((s) => s.sync),
+    [FORK_WS_METHODS.secretsLock]: (input: ForkSecretsAccountIdInput) =>
+      secrets((s) => s.lock(input)),
+    [FORK_WS_METHODS.secretsLogout]: (input: ForkSecretsAccountIdInput) =>
+      secrets((s) => s.logout(input)),
+    [FORK_WS_METHODS.secretsSync]: (input: ForkSecretsAccountIdInput) =>
+      secrets((s) => s.sync(input)),
     [FORK_WS_METHODS.secretsSetCollections]: (input: ForkSecretsSetCollectionsInput) =>
       secrets((s) => s.setCollections(input)),
+    [FORK_WS_METHODS.secretsUpdateCollection]: (input: ForkSecretsUpdateCollectionInput) =>
+      secrets((s) => s.updateCollection(input)),
     [FORK_WS_METHODS.secretsUpdateItem]: (input: ForkSecretsUpdateItemInput) =>
       secrets((s) => s.updateItem(input)),
+    [FORK_WS_METHODS.secretsSetProjectSaveDestination]: (
+      input: ForkSecretsSetProjectSaveDestinationInput,
+    ) => secrets((s) => s.setProjectSaveDestination(input)),
     [FORK_WS_METHODS.secretsInstallCli]: () => secrets((s) => s.installCli),
     [FORK_WS_METHODS.secretsInstallSandbox]: () => secrets((s) => s.installSandbox),
+    [FORK_WS_METHODS.secretsGetPendingSave]: (input: ForkSecretsGetPendingSaveInput) =>
+      secrets((s) => s.getPendingSave(input)),
+    [FORK_WS_METHODS.secretsAnswerSave]: (input: ForkSecretsAnswerSaveInput) =>
+      secrets((s) =>
+        s
+          .answerPendingSave(input)
+          .pipe(
+            Effect.tap((result) =>
+              recordSaveCardOutcome(threadManagement, input.threadId, input.turnItemId, result),
+            ),
+          ),
+      ),
     [FORK_WS_METHODS.hubGetStatus]: (input: ForkHubStatusInput) =>
       hub(HubApi.getStatus(input.sourceId)),
     [FORK_WS_METHODS.hubStartLogin]: (input: ForkHubStartLoginInput) =>

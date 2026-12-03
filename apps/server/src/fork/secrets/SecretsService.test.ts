@@ -3,7 +3,14 @@
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
-import { OrchestratorMcpFailure, ProjectId } from "@t3tools/contracts";
+import {
+  OrchestratorMcpFailure,
+  ProjectId,
+  ThreadId,
+  TurnItemId,
+  type ForkSecretsAccountState,
+  type ForkSecretsState,
+} from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -46,6 +53,7 @@ import {
 import * as Nono from "./Nono.ts";
 import { FAKE_NONO_SCRIPT, makeTarGz, readFakeNonoRun, writeFakeNono } from "./fakeNono.testkit.ts";
 import * as SecretsService from "./SecretsService.ts";
+import { DEFAULT_ACCOUNT_ID, loadSecretsFile } from "./SecretsState.ts";
 import * as SecureExec from "./SecureExec.ts";
 
 const projectA = ProjectId.make("project-a");
@@ -153,13 +161,13 @@ const layerPausableCli = Layer.effectContext(
       BitwardenCli.BitwardenCli,
       BitwardenCli.BitwardenCli.of({
         ...real,
-        status: (cli, session) => pausable("status", real.status(cli, session)),
-        configServer: (cli, serverUrl) =>
-          pausable("configServer", real.configServer(cli, serverUrl)),
-        listCollections: (cli, session) =>
-          pausable("listCollections", real.listCollections(cli, session)),
-        listItems: (cli, session, collectionIds) =>
-          pausable("listItems", real.listItems(cli, session, collectionIds)),
+        status: (cli, session, dir) => pausable("status", real.status(cli, session, dir)),
+        configServer: (cli, serverUrl, dir) =>
+          pausable("configServer", real.configServer(cli, serverUrl, dir)),
+        listCollections: (cli, session, dir) =>
+          pausable("listCollections", real.listCollections(cli, session, dir)),
+        listItems: (cli, session, collectionIds, dir) =>
+          pausable("listItems", real.listItems(cli, session, collectionIds, dir)),
       }),
     ).pipe(
       Context.add(
@@ -296,6 +304,15 @@ const hostEnvironment = {
   BITWARDENCLI_APPDATA_DIR: "/nonexistent/ambient-bitwarden",
 };
 
+const accountOf = (
+  state: ForkSecretsState,
+  accountId: string = DEFAULT_ACCOUNT_ID,
+): ForkSecretsAccountState => {
+  const found = state.accounts.find((candidate) => candidate.id === accountId);
+  assert(found !== undefined);
+  return found;
+};
+
 const setup = Effect.fn("setup")(function* (vault: FakeVault = defaultVault()) {
   const secrets = yield* SecretsService.SecretsService;
   const cli = yield* BitwardenCli.BitwardenCli;
@@ -307,14 +324,25 @@ const setup = Effect.fn("setup")(function* (vault: FakeVault = defaultVault()) {
     vault,
   });
   yield* secrets.configure({ cliPath });
-  return { secrets, dataDirectory: cli.dataDirectory, cliPath, vault };
+  const current = yield* secrets.getState;
+  if (current.accounts.length === 0) {
+    yield* secrets.addAccount({});
+  }
+  return {
+    secrets,
+    dataDirectory: cli.dataDirectory,
+    cliPath,
+    vault,
+    accountId: DEFAULT_ACCOUNT_ID,
+  };
 });
 
 /** Runs the sign-in command Settings shows, as a person would in a terminal on the host. */
 const signInFromTerminal = Effect.fn("signInFromTerminal")(function* (
   secrets: SecretsService.SecretsService["Service"],
+  accountId: string = DEFAULT_ACCOUNT_ID,
 ) {
-  const { loginCommand } = yield* secrets.getState;
+  const { loginCommand } = accountOf(yield* secrets.getState, accountId);
   assert(loginCommand !== null);
   yield* Effect.sync(() =>
     NodeChildProcess.execFileSync("/bin/sh", ["-c", loginCommand], {
@@ -326,16 +354,24 @@ const signInFromTerminal = Effect.fn("signInFromTerminal")(function* (
 
 const signIn = Effect.fn("signIn")(function* (vault: FakeVault = defaultVault()) {
   const harness = yield* setup(vault);
-  yield* signInFromTerminal(harness.secrets);
-  const state = yield* harness.secrets.unlock({ password: vault.password });
-  return { ...harness, state };
+  yield* signInFromTerminal(harness.secrets, harness.accountId);
+  const state = yield* harness.secrets.unlock({
+    accountId: harness.accountId,
+    password: vault.password,
+  });
+  return { ...harness, state, account: accountOf(state, harness.accountId) };
 });
 
 const grantProdDb = Effect.fn("grantProdDb")(function* (
   secrets: SecretsService.SecretsService["Service"],
+  accountId: string = DEFAULT_ACCOUNT_ID,
 ) {
-  yield* secrets.setCollections({ collectionIds: [INFRA_COLLECTION_ID] });
-  return yield* secrets.updateItem({ itemId: PROD_DB_ITEM_ID, grant: [projectA] });
+  yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+  return yield* secrets.updateItem({
+    accountId,
+    itemId: PROD_DB_ITEM_ID,
+    grant: [projectA],
+  });
 });
 
 const runAs = (
@@ -370,22 +406,19 @@ const runAs = (
 describe("Bitwarden connection", () => {
   it.live("signs in with the shown command and keeps the password out of arguments", () =>
     Effect.gen(function* () {
-      // The ambient BITWARDENCLI_APPDATA_DIR would fail the fake, so this also proves the command
-      // signs in T3's own login.
-      const { state, dataDirectory, vault } = yield* signIn();
-      expect(state.status).toBe("ready");
-      expect(state.account).toEqual({
+      const { account, dataDirectory, vault } = yield* signIn();
+      expect(account.status).toBe("ready");
+      expect({ email: account.email, serverUrl: account.serverUrl }).toEqual({
         email: "agent@example.com",
         serverUrl: "https://vault.bitwarden.com",
       });
-      expect(state.availableCollections.map((collection) => collection.name)).toEqual([
+      expect(account.availableCollections.map((collection) => collection.name)).toEqual([
         "Billing",
         "Infra",
       ]);
-      expect(state.availableCollections[0]?.organizationName).toBe("Acme");
+      expect(account.availableCollections[0]?.organizationName).toBe("Acme");
 
       const invocations = yield* readInvocations(dataDirectory);
-      // The terminal signs in and locks again, so the session key it printed stops working.
       const fromTerminal = invocations.filter(
         (invocation) => invocation.args[0] !== "--nointeraction",
       );
@@ -407,13 +440,13 @@ describe("Bitwarden connection", () => {
   it.live("stays locked after a wrong master password, and unlocks after the right one", () =>
     Effect.gen(function* () {
       const vault = defaultVault();
-      const { secrets } = yield* setup(vault);
-      yield* signInFromTerminal(secrets);
-      const wrong = yield* secrets.unlock({ password: "nope" }).pipe(Effect.flip);
+      const { secrets, accountId } = yield* setup(vault);
+      yield* signInFromTerminal(secrets, accountId);
+      const wrong = yield* secrets.unlock({ accountId, password: "nope" }).pipe(Effect.flip);
       expect(wrong.reason).toBe("unlock_failed");
-      expect((yield* secrets.getState).status).toBe("locked");
-      const unlocked = yield* secrets.unlock({ password: vault.password });
-      expect(unlocked.status).toBe("ready");
+      expect(accountOf(yield* secrets.getState, accountId).status).toBe("locked");
+      const unlocked = yield* secrets.unlock({ accountId, password: vault.password });
+      expect(accountOf(unlocked, accountId).status).toBe("ready");
     }).pipe(
       Effect.provide(layerReal),
       Effect.provideService(HostProcess.Environment, hostEnvironment),
@@ -422,15 +455,15 @@ describe("Bitwarden connection", () => {
 
   it.live("names who is signed in while the vault is locked", () =>
     Effect.gen(function* () {
-      const { secrets, dataDirectory, vault } = yield* signIn();
-      expect((yield* secrets.lock).account?.email).toBe(vault.email);
-      yield* secrets.logout;
+      const { secrets, dataDirectory, vault, accountId } = yield* signIn();
+      expect(accountOf(yield* secrets.lock({ accountId }), accountId).email).toBe(vault.email);
+      yield* secrets.logout({ accountId });
       yield* writeFakeVault(dataDirectory, { ...vault, email: "someone-else@example.com" });
-      yield* signInFromTerminal(secrets);
-      yield* secrets.unlock({ password: "nope" }).pipe(Effect.flip);
-      const state = yield* secrets.getState;
-      expect(state.status).toBe("locked");
-      expect(state.account?.email).toBe("someone-else@example.com");
+      yield* signInFromTerminal(secrets, accountId);
+      yield* secrets.unlock({ accountId, password: "nope" }).pipe(Effect.flip);
+      const account = accountOf(yield* secrets.getState, accountId);
+      expect(account.status).toBe("locked");
+      expect(account.email).toBe("someone-else@example.com");
     }).pipe(
       Effect.provide(layerReal),
       Effect.provideService(HostProcess.Environment, hostEnvironment),
@@ -439,19 +472,18 @@ describe("Bitwarden connection", () => {
 
   it.live("lets a lock win over an unlock that was still finishing", () =>
     Effect.gen(function* () {
-      const { secrets, dataDirectory, vault } = yield* signIn();
-      yield* secrets.lock;
+      const { secrets, dataDirectory, vault, accountId } = yield* signIn();
+      yield* secrets.lock({ accountId });
       const pause = yield* CliPause;
       yield* pause.arm("listCollections");
       const unlocking = yield* secrets
-        .unlock({ password: vault.password })
+        .unlock({ accountId, password: vault.password })
         .pipe(Effect.flip, Effect.forkChild);
       yield* pause.reached;
-      expect((yield* secrets.lock).status).toBe("locked");
+      expect(accountOf(yield* secrets.lock({ accountId }), accountId).status).toBe("locked");
       yield* pause.release;
       expect((yield* Fiber.join(unlocking)).reason).toBe("locked");
-      expect((yield* secrets.getState).status).toBe("locked");
-      // The session that unlock created was locked in `bw` as well.
+      expect(accountOf(yield* secrets.getState, accountId).status).toBe("locked");
       const invocations = yield* readInvocations(dataDirectory);
       expect(invocations.at(-1)).toMatchObject({
         args: ["--nointeraction", "lock"],
@@ -465,18 +497,18 @@ describe("Bitwarden connection", () => {
 
   it.live("lets a lock win over an unlock that was still checking the account", () =>
     Effect.gen(function* () {
-      const { secrets, vault } = yield* signIn();
-      yield* secrets.lock;
+      const { secrets, vault, accountId } = yield* signIn();
+      yield* secrets.lock({ accountId });
       const pause = yield* CliPause;
       yield* pause.arm("status");
       const unlocking = yield* secrets
-        .unlock({ password: vault.password })
+        .unlock({ accountId, password: vault.password })
         .pipe(Effect.flip, Effect.forkChild);
       yield* pause.reached;
-      expect((yield* secrets.lock).status).toBe("locked");
+      expect(accountOf(yield* secrets.lock({ accountId }), accountId).status).toBe("locked");
       yield* pause.release;
       expect((yield* Fiber.join(unlocking)).reason).toBe("locked");
-      expect((yield* secrets.getState).status).toBe("locked");
+      expect(accountOf(yield* secrets.getState, accountId).status).toBe("locked");
     }).pipe(
       Effect.provide(layerPausable),
       Effect.provideService(HostProcess.Environment, hostEnvironment),
@@ -485,22 +517,24 @@ describe("Bitwarden connection", () => {
 
   it.live("keeps the first unlock's session when a second unlock waited behind it", () =>
     Effect.gen(function* () {
-      const { secrets, dataDirectory, vault } = yield* signIn();
-      yield* grantProdDb(secrets);
-      yield* secrets.lock;
+      const { secrets, dataDirectory, vault, accountId } = yield* signIn();
+      yield* grantProdDb(secrets, accountId);
+      yield* secrets.lock({ accountId });
       const unlocksBefore = (yield* readInvocations(dataDirectory)).filter((invocation) =>
         invocation.args.includes("unlock"),
       ).length;
       const pause = yield* CliPause;
       yield* pause.arm("listCollections");
-      const first = yield* secrets.unlock({ password: vault.password }).pipe(Effect.forkChild);
+      const first = yield* secrets
+        .unlock({ accountId, password: vault.password })
+        .pipe(Effect.forkChild);
       yield* pause.reached;
       const second = yield* secrets
-        .unlock({ password: vault.password })
+        .unlock({ accountId, password: vault.password })
         .pipe(Effect.forkChild({ startImmediately: true }));
       yield* pause.release;
-      expect((yield* Fiber.join(first)).status).toBe("ready");
-      expect((yield* Fiber.join(second)).status).toBe("ready");
+      expect(accountOf(yield* Fiber.join(first), accountId).status).toBe("ready");
+      expect(accountOf(yield* Fiber.join(second), accountId).status).toBe("ready");
       const unlocksAfter = (yield* readInvocations(dataDirectory)).filter((invocation) =>
         invocation.args.includes("unlock"),
       ).length;
@@ -515,26 +549,26 @@ describe("Bitwarden connection", () => {
 
   it.live("applies a collection change made during a sync after the sync", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
+      const { secrets, accountId } = yield* signIn();
       yield* secrets.setCollections({
+        accountId,
         collectionIds: [INFRA_COLLECTION_ID, BILLING_COLLECTION_ID],
       });
       const pause = yield* CliPause;
       yield* pause.arm("listItems");
-      const syncing = yield* secrets.sync.pipe(Effect.forkChild);
+      const syncing = yield* secrets.sync({ accountId }).pipe(Effect.forkChild);
       yield* pause.reached;
-      // Started at once so, without serialization, it would reach `bw` before the sync resumes.
       const choosing = yield* secrets
-        .setCollections({ collectionIds: [INFRA_COLLECTION_ID] })
+        .setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] })
         .pipe(Effect.forkChild({ startImmediately: true }));
       yield* pause.release;
       yield* Fiber.join(syncing);
       yield* Fiber.join(choosing);
-      const state = yield* secrets.getState;
-      expect(state.selectedCollections.map((collection) => collection.id)).toEqual([
+      const account = accountOf(yield* secrets.getState, accountId);
+      expect(account.selectedCollections.map((collection) => collection.id)).toEqual([
         INFRA_COLLECTION_ID,
       ]);
-      expect(state.items.every((item) => item.collectionIds.includes(INFRA_COLLECTION_ID))).toBe(
+      expect(account.items.every((item) => item.collectionIds.includes(INFRA_COLLECTION_ID))).toBe(
         true,
       );
     }).pipe(
@@ -545,9 +579,11 @@ describe("Bitwarden connection", () => {
 
   it.live("reports a kept session it couldn't remove when stay-unlocked turns off", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
-      yield* secrets.configure({ keepUnlocked: true });
-      const error = yield* secrets.configure({ keepUnlocked: false }).pipe(Effect.flip);
+      const { secrets, accountId } = yield* signIn();
+      yield* secrets.updateAccount({ accountId, keepUnlocked: true });
+      const error = yield* secrets
+        .updateAccount({ accountId, keepUnlocked: false })
+        .pipe(Effect.flip);
       expect(error.reason).toBe("persist_failed");
     }).pipe(
       Effect.provide(layerFailingRemove),
@@ -557,19 +593,27 @@ describe("Bitwarden connection", () => {
 
   it.live("locks and logs out, and refuses to change servers while signed in", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
+      const { secrets, accountId } = yield* signIn();
       const changing = yield* secrets
-        .configure({ serverUrl: "https://vault.example.com" })
+        .updateAccount({ accountId, serverUrl: "https://vault.example.com" })
         .pipe(Effect.flip);
       expect(changing.reason).toBe("already_authenticated");
-      expect((yield* secrets.lock).status).toBe("locked");
-      expect((yield* secrets.logout).status).toBe("unauthenticated");
-      const moved = yield* secrets.configure({ serverUrl: "https://vault.example.com/" });
-      expect(moved.serverUrl).toBe("https://vault.example.com");
-      const nested = yield* secrets.configure({ serverUrl: "https://example.com/bitwarden/" });
-      expect(nested.serverUrl).toBe("https://example.com/bitwarden");
+      expect(accountOf(yield* secrets.lock({ accountId }), accountId).status).toBe("locked");
+      expect(accountOf(yield* secrets.logout({ accountId }), accountId).status).toBe(
+        "unauthenticated",
+      );
+      const moved = yield* secrets.updateAccount({
+        accountId,
+        serverUrl: "https://vault.example.com/",
+      });
+      expect(accountOf(moved, accountId).serverUrl).toBe("https://vault.example.com");
+      const nested = yield* secrets.updateAccount({
+        accountId,
+        serverUrl: "https://example.com/bitwarden/",
+      });
+      expect(accountOf(nested, accountId).serverUrl).toBe("https://example.com/bitwarden");
       const insecure = yield* secrets
-        .configure({ serverUrl: "http://vault.example.com" })
+        .updateAccount({ accountId, serverUrl: "http://vault.example.com" })
         .pipe(Effect.flip);
       expect(insecure.reason).toBe("invalid_server_url");
     }).pipe(
@@ -600,13 +644,17 @@ describe("Bitwarden connection", () => {
 describe("catalog", () => {
   it.live("keeps aliases and grants by item id across syncs and starts new items ungranted", () =>
     Effect.gen(function* () {
-      const { secrets, dataDirectory, vault } = yield* signIn();
-      const selected = yield* secrets.setCollections({ collectionIds: [INFRA_COLLECTION_ID] });
+      const { secrets, dataDirectory, vault, accountId } = yield* signIn();
+      const selected = accountOf(
+        yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] }),
+        accountId,
+      );
       expect(selected.items.map((item) => [item.alias, item.grant])).toEqual([
         ["DEPLOY_TOKEN", []],
         ["PROD_DB", []],
       ]);
       yield* secrets.updateItem({
+        accountId,
         itemId: PROD_DB_ITEM_ID,
         alias: "DATABASE_PASSWORD",
         grant: [projectA],
@@ -627,7 +675,7 @@ describe("catalog", () => {
           },
         ],
       });
-      const synced = yield* secrets.sync;
+      const synced = accountOf(yield* secrets.sync({ accountId }), accountId);
       const byId = new Map(synced.items.map((item) => [item.itemId, item]));
       expect(byId.get(PROD_DB_ITEM_ID)).toMatchObject({
         name: "Production database",
@@ -647,18 +695,18 @@ describe("catalog", () => {
 
   it.live("rejects invalid and duplicate aliases", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
-      yield* secrets.setCollections({ collectionIds: [INFRA_COLLECTION_ID] });
+      const { secrets, accountId } = yield* signIn();
+      yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
       const reserved = yield* secrets
-        .updateItem({ itemId: PROD_DB_ITEM_ID, alias: "PATH" })
+        .updateItem({ accountId, itemId: PROD_DB_ITEM_ID, alias: "PATH" })
         .pipe(Effect.flip);
       expect(reserved.reason).toBe("invalid_alias");
       const lower = yield* secrets
-        .updateItem({ itemId: PROD_DB_ITEM_ID, alias: "prod" })
+        .updateItem({ accountId, itemId: PROD_DB_ITEM_ID, alias: "prod" })
         .pipe(Effect.flip);
       expect(lower.reason).toBe("invalid_alias");
       const taken = yield* secrets
-        .updateItem({ itemId: PROD_DB_ITEM_ID, alias: "DEPLOY_TOKEN" })
+        .updateItem({ accountId, itemId: PROD_DB_ITEM_ID, alias: "DEPLOY_TOKEN" })
         .pipe(Effect.flip);
       expect(taken.reason).toBe("alias_taken");
     }).pipe(
@@ -669,15 +717,18 @@ describe("catalog", () => {
 
   it.live("starts a fresh catalog when a different account signs in", () =>
     Effect.gen(function* () {
-      const { secrets, dataDirectory, vault } = yield* signIn();
-      yield* grantProdDb(secrets);
-      yield* secrets.logout;
+      const { secrets, dataDirectory, vault, accountId } = yield* signIn();
+      yield* grantProdDb(secrets, accountId);
+      yield* secrets.logout({ accountId });
       yield* writeFakeVault(dataDirectory, { ...vault, email: "someone-else@example.com" });
-      yield* signInFromTerminal(secrets);
-      const state = yield* secrets.unlock({ password: vault.password });
-      expect(state.account?.email).toBe("someone-else@example.com");
-      expect(state.selectedCollections).toEqual([]);
-      expect(state.items).toEqual([]);
+      yield* signInFromTerminal(secrets, accountId);
+      const account = accountOf(
+        yield* secrets.unlock({ accountId, password: vault.password }),
+        accountId,
+      );
+      expect(account.email).toBe("someone-else@example.com");
+      expect(account.selectedCollections).toEqual([]);
+      expect(account.items).toEqual([]);
     }).pipe(
       Effect.provide(layerReal),
       Effect.provideService(HostProcess.Environment, hostEnvironment),
@@ -686,9 +737,9 @@ describe("catalog", () => {
 
   it.live("rejects a collection the account can't see", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
+      const { secrets, accountId } = yield* signIn();
       const error = yield* secrets
-        .setCollections({ collectionIds: ["9f9f9f9f-0000-4000-8000-000000000000"] })
+        .setCollections({ accountId, collectionIds: ["9f9f9f9f-0000-4000-8000-000000000000"] })
         .pipe(Effect.flip);
       expect(error.reason).toBe("collection_not_found");
     }).pipe(
@@ -760,10 +811,16 @@ describe("secure commands", () => {
 
   it.live("grants to all projects reach every project, and locking refuses new commands", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
-      yield* secrets.setCollections({ collectionIds: [INFRA_COLLECTION_ID] });
-      const state = yield* secrets.updateItem({ itemId: PROD_DB_ITEM_ID, grant: "all" });
-      expect(state.items.find((item) => item.itemId === PROD_DB_ITEM_ID)?.grant).toBe("all");
+      const { secrets, accountId } = yield* signIn();
+      yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+      const state = yield* secrets.updateItem({
+        accountId,
+        itemId: PROD_DB_ITEM_ID,
+        grant: "all",
+      });
+      expect(
+        accountOf(state, accountId).items.find((item) => item.itemId === PROD_DB_ITEM_ID)?.grant,
+      ).toBe("all");
       const result = yield* runAs(secrets, {
         aliases: ["PROD_DB"],
         command: "echo ok",
@@ -773,7 +830,7 @@ describe("secure commands", () => {
       expect(
         (yield* secrets.listForProject(projectB)).secrets.map((secret) => secret.alias),
       ).toEqual(["PROD_DB"]);
-      yield* secrets.lock;
+      yield* secrets.lock({ accountId });
       const locked = yield* runAs(secrets, { aliases: ["PROD_DB"], command: "true" }).pipe(
         Effect.flip,
       );
@@ -787,9 +844,9 @@ describe("secure commands", () => {
 
   it.live("drops grants when a collection is deselected", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
-      yield* grantProdDb(secrets);
-      yield* secrets.setCollections({ collectionIds: [BILLING_COLLECTION_ID] });
+      const { secrets, accountId } = yield* signIn();
+      yield* grantProdDb(secrets, accountId);
+      yield* secrets.setCollections({ accountId, collectionIds: [BILLING_COLLECTION_ID] });
       const error = yield* runAs(secrets, { aliases: ["PROD_DB"], command: "true" }).pipe(
         Effect.flip,
       );
@@ -840,13 +897,13 @@ describe("stopping secure commands", () => {
     Effect.gen(function* () {
       const exec = yield* blockingExec;
       yield* Effect.gen(function* () {
-        const { secrets } = yield* signIn();
-        yield* grantProdDb(secrets);
+        const { secrets, accountId } = yield* signIn();
+        yield* grantProdDb(secrets, accountId);
         const running = yield* runAs(secrets, { aliases: ["PROD_DB"], command: "sleep 60" }).pipe(
           Effect.forkChild,
         );
         yield* Deferred.await(exec.started);
-        yield* secrets.updateItem({ itemId: PROD_DB_ITEM_ID, grant: [] });
+        yield* secrets.updateItem({ accountId, itemId: PROD_DB_ITEM_ID, grant: [] });
         const exit = yield* Fiber.await(running);
         assert(Exit.isFailure(exit));
         expect(Exit.findErrorOption(exit).pipe(Option.getOrUndefined)).toMatchObject({
@@ -861,13 +918,13 @@ describe("stopping secure commands", () => {
     Effect.gen(function* () {
       const exec = yield* blockingExec;
       yield* Effect.gen(function* () {
-        const { secrets } = yield* signIn();
-        yield* grantProdDb(secrets);
+        const { secrets, accountId } = yield* signIn();
+        yield* grantProdDb(secrets, accountId);
         const running = yield* runAs(secrets, { aliases: ["PROD_DB"], command: "sleep 60" }).pipe(
           Effect.forkChild,
         );
         yield* Deferred.await(exec.started);
-        yield* secrets.lock;
+        yield* secrets.lock({ accountId });
         const exit = yield* Fiber.await(running);
         expect(Exit.findErrorOption(exit).pipe(Option.getOrUndefined)).toMatchObject({
           reason: "stopped_locked",
@@ -894,13 +951,13 @@ describe("stopping secure commands", () => {
         }),
       );
       yield* Effect.gen(function* () {
-        const { secrets } = yield* signIn();
-        yield* grantProdDb(secrets);
+        const { secrets, accountId } = yield* signIn();
+        yield* grantProdDb(secrets, accountId);
         const running = yield* runAs(secrets, { aliases: ["PROD_DB"], command: "true" }).pipe(
           Effect.forkChild,
         );
         yield* Deferred.await(admitted);
-        yield* secrets.updateItem({ itemId: PROD_DB_ITEM_ID, grant: [projectB] });
+        yield* secrets.updateItem({ accountId, itemId: PROD_DB_ITEM_ID, grant: [projectB] });
         yield* Deferred.succeed(proceed, undefined);
         const exit = yield* Fiber.await(running);
         expect(Exit.findErrorOption(exit).pipe(Option.getOrUndefined)).toMatchObject({
@@ -930,13 +987,13 @@ describe("stopping secure commands", () => {
 
   it.live("delivers the value to the real process", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
-      yield* secrets.setCollections({ collectionIds: [INFRA_COLLECTION_ID] });
-      yield* secrets.updateItem({ itemId: PROD_DB_ITEM_ID, grant: [projectA] });
-      const state = yield* secrets.getState;
-      const token = state.items.find((item) => item.alias === "DEPLOY_TOKEN");
+      const { secrets, accountId } = yield* signIn();
+      yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+      yield* secrets.updateItem({ accountId, itemId: PROD_DB_ITEM_ID, grant: [projectA] });
+      const account = accountOf(yield* secrets.getState, accountId);
+      const token = account.items.find((item) => item.alias === "DEPLOY_TOKEN");
       assert(token !== undefined);
-      yield* secrets.updateItem({ itemId: token.itemId, grant: [projectA] });
+      yield* secrets.updateItem({ accountId, itemId: token.itemId, grant: [projectA] });
       const result = yield* runAs(secrets, {
         aliases: ["DEPLOY_TOKEN"],
         command: `node -e 'process.stdout.write(JSON.stringify({ token: process.env.DEPLOY_TOKEN }))'`,
@@ -1076,14 +1133,14 @@ describe("one-off values and SSH keys", () => {
         }),
       );
       yield* Effect.gen(function* () {
-        const { secrets } = yield* signIn();
+        const { secrets, accountId } = yield* signIn();
         const running = yield* runAs(secrets, {
           aliases: [],
           command: "long",
           oneOff: { names: ["TOKEN"], consume: Effect.succeed(["value-123456"]) },
         }).pipe(Effect.forkChild);
         yield* Deferred.await(started);
-        yield* secrets.lock;
+        yield* secrets.lock({ accountId });
         yield* Deferred.succeed(release, undefined);
         expect((yield* Fiber.join(running)).stdout).toBe("done");
       }).pipe(Effect.provide(layerWith(exec)));
@@ -1108,10 +1165,16 @@ describe("one-off values and SSH keys", () => {
         ],
       };
       yield* Effect.gen(function* () {
-        const { secrets } = yield* signIn(vault);
-        yield* secrets.setCollections({ collectionIds: [INFRA_COLLECTION_ID] });
-        const state = yield* secrets.updateItem({ itemId: SSH_ITEM_ID, grant: [projectA] });
-        expect(state.items.find((item) => item.itemId === SSH_ITEM_ID)).toMatchObject({
+        const { secrets, accountId } = yield* signIn(vault);
+        yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+        const state = yield* secrets.updateItem({
+          accountId,
+          itemId: SSH_ITEM_ID,
+          grant: [projectA],
+        });
+        expect(
+          accountOf(state, accountId).items.find((item) => item.itemId === SSH_ITEM_ID),
+        ).toMatchObject({
           alias: "DEPLOY_KEY",
           kind: "ssh_key",
         });
@@ -1145,9 +1208,13 @@ describe("managed Bitwarden CLI", () => {
         version: BitwardenCli.MANAGED_CLI_VERSION,
         installVersion: BitwardenCli.MANAGED_CLI_VERSION,
       });
-      expect(state.status).toBe("unauthenticated");
-      yield* signInFromTerminal(secrets);
-      expect((yield* secrets.unlock({ password: vault.password })).status).toBe("ready");
+      const added = yield* secrets.addAccount({});
+      const accountId = added.accounts[0]!.id;
+      expect(accountOf(added, accountId).status).toBe("unauthenticated");
+      yield* signInFromTerminal(secrets, accountId);
+      expect(
+        accountOf(yield* secrets.unlock({ accountId, password: vault.password }), accountId).status,
+      ).toBe("ready");
     }).pipe(
       Effect.provide(layerInstalling(fakeCliArchive)),
       Effect.provideService(HostProcess.Environment, hostEnvironment),
@@ -1169,11 +1236,12 @@ describe("managed Bitwarden CLI", () => {
 
   it.live("locks a session opened through another executable when it installs", () =>
     Effect.gen(function* () {
-      const { secrets, vault } = yield* signIn();
+      const { secrets, vault, accountId } = yield* signIn();
       const state = yield* secrets.installCli;
-      expect(state).toMatchObject({ status: "locked", cli: { managed: true } });
-      const unlocked = yield* secrets.unlock({ password: vault.password });
-      expect(unlocked.status).toBe("ready");
+      expect(state.cli.managed).toBe(true);
+      expect(accountOf(state, accountId).status).toBe("locked");
+      const unlocked = yield* secrets.unlock({ accountId, password: vault.password });
+      expect(accountOf(unlocked, accountId).status).toBe("ready");
     }).pipe(
       Effect.provide(layerInstalling(fakeCliArchive)),
       Effect.provideService(HostProcess.Environment, hostEnvironment),
@@ -1304,7 +1372,11 @@ describe("sandbox", () => {
         }).pipe(Effect.flip),
       ).toMatchObject({ reason: "sandbox_dropped_name", alias: "PYTHONPATH" });
       expect(yield* Ref.get(consumed)).toBe(0);
-      yield* secrets.updateItem({ itemId: PROD_DB_ITEM_ID, alias: "OP_SERVICE_ACCOUNT_TOKEN" });
+      yield* secrets.updateItem({
+        accountId: DEFAULT_ACCOUNT_ID,
+        itemId: PROD_DB_ITEM_ID,
+        alias: "OP_SERVICE_ACCOUNT_TOKEN",
+      });
       expect(
         yield* runAs(secrets, { aliases: ["OP_SERVICE_ACCOUNT_TOKEN"], command: "true" }).pipe(
           Effect.flip,
@@ -1423,9 +1495,12 @@ describe("saving secrets", () => {
 
   const allowSaving = Effect.fn("allowSaving")(function* (
     secrets: SecretsService.SecretsService["Service"],
+    accountId: string = DEFAULT_ACCOUNT_ID,
   ) {
-    yield* secrets.setCollections({ collectionIds: [INFRA_COLLECTION_ID] });
-    return yield* secrets.configure({ saveCollectionId: INFRA_COLLECTION_ID });
+    yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+    return yield* secrets.configure({
+      defaultSaveDestination: { accountId, collectionId: INFRA_COLLECTION_ID },
+    });
   });
 
   it.live("saves a private key pasted without its line breaks in its usual layout", () =>
@@ -1460,19 +1535,25 @@ describe("saving secrets", () => {
 
   it.live("saves a requested value as a login granted to the project", () =>
     Effect.gen(function* () {
-      const { secrets, dataDirectory } = yield* signIn();
-      expect((yield* allowSaving(secrets)).saveCollectionId).toBe(INFRA_COLLECTION_ID);
+      const { secrets, dataDirectory, accountId } = yield* signIn();
+      expect((yield* allowSaving(secrets, accountId)).defaultSaveDestination).toEqual({
+        accountId,
+        collectionId: INFRA_COLLECTION_ID,
+      });
       const value = "nT0k3n-Zx9-Qw8-Er7";
       const result = yield* saveAs(secrets, { username: "svc", source: fromRef(value) });
       expect(result).toEqual({
         saved: true,
         alias: "NEW_TOKEN",
+        account: "agent@example.com",
         collection: "Acme / Infra",
         exitCode: null,
         timedOut: false,
         stderr: "",
       });
-      const saved = (yield* secrets.getState).items.find((item) => item.alias === "NEW_TOKEN");
+      const saved = accountOf(yield* secrets.getState, accountId).items.find(
+        (item) => item.alias === "NEW_TOKEN",
+      );
       expect(saved).toMatchObject({ name: "New token", kind: "login", username: "svc" });
       expect(saved?.grant).toEqual([projectA]);
       const stored = (yield* readFakeVault(dataDirectory)).items.find(
@@ -1524,6 +1605,7 @@ describe("saving secrets", () => {
       expect(result).toEqual({
         saved: false,
         alias: null,
+        account: null,
         collection: null,
         exitCode: 3,
         timedOut: false,
@@ -1569,11 +1651,19 @@ describe("saving secrets", () => {
           `while [ ! -e '${go}' ]; do sleep 0.05; done; echo 'gEn-Val-Zx8Cv7Bn6Mq5'`,
         ),
       }).pipe(Effect.result, Effect.forkChild({ startImmediately: true }));
-      yield* secrets.logout;
-      yield* signInFromTerminal(secrets);
-      yield* secrets.unlock({ password: vault.password });
-      yield* secrets.setCollections({ collectionIds: [BILLING_COLLECTION_ID] });
-      yield* secrets.configure({ saveCollectionId: BILLING_COLLECTION_ID });
+      yield* secrets.logout({ accountId: DEFAULT_ACCOUNT_ID });
+      yield* signInFromTerminal(secrets, DEFAULT_ACCOUNT_ID);
+      yield* secrets.unlock({ accountId: DEFAULT_ACCOUNT_ID, password: vault.password });
+      yield* secrets.setCollections({
+        accountId: DEFAULT_ACCOUNT_ID,
+        collectionIds: [BILLING_COLLECTION_ID],
+      });
+      yield* secrets.configure({
+        defaultSaveDestination: {
+          accountId: DEFAULT_ACCOUNT_ID,
+          collectionId: BILLING_COLLECTION_ID,
+        },
+      });
       const itemsBefore = (yield* readFakeVault(dataDirectory)).items.length;
       yield* fileSystem.writeFileString(go, "");
       const outcome = yield* Fiber.join(saving);
@@ -1594,7 +1684,7 @@ describe("saving secrets", () => {
       const stopped = yield* Ref.make(false);
       const consumed = yield* Ref.make(0);
       yield* pause.arm("listItems");
-      const syncing = yield* secrets.sync.pipe(Effect.forkChild);
+      const syncing = yield* secrets.sync({ accountId: DEFAULT_ACCOUNT_ID }).pipe(Effect.forkChild);
       yield* pause.reached;
       const saving = yield* saveAs(secrets, {
         source: {
@@ -1632,7 +1722,7 @@ describe("saving secrets", () => {
       const runEnded = yield* Ref.make(false);
       const consumed = yield* Ref.make(0);
       yield* pause.arm("listItems");
-      const syncing = yield* secrets.sync.pipe(Effect.forkChild);
+      const syncing = yield* secrets.sync({ accountId: DEFAULT_ACCOUNT_ID }).pipe(Effect.forkChild);
       yield* pause.reached;
       const saving = yield* saveAs(secrets, {
         source: {
@@ -1690,10 +1780,13 @@ describe("saving secrets", () => {
 
   it.live("stops saving when its collection is no longer synced", () =>
     Effect.gen(function* () {
-      const { secrets } = yield* signIn();
-      yield* allowSaving(secrets);
-      const state = yield* secrets.setCollections({ collectionIds: [BILLING_COLLECTION_ID] });
-      expect(state.saveCollectionId).toBeNull();
+      const { secrets, accountId } = yield* signIn();
+      yield* allowSaving(secrets, accountId);
+      const state = yield* secrets.setCollections({
+        accountId,
+        collectionIds: [BILLING_COLLECTION_ID],
+      });
+      expect(state.defaultSaveDestination).toBeNull();
       const error = yield* saveAs(secrets, { source: fromRef("nT0k3n-Zx9-Qw8-Er7") }).pipe(
         Effect.flip,
       );
@@ -1784,7 +1877,9 @@ describe("Windows hosts", () => {
       name: "bw.exe",
     });
     yield* secrets.configure({ cliPath });
-    const { loginCommand, cli: found } = yield* secrets.getState;
+    yield* secrets.addAccount({});
+    const { cli: found } = yield* secrets.getState;
+    const { loginCommand } = accountOf(yield* secrets.getState, DEFAULT_ACCOUNT_ID);
     const bw = found.path ?? "";
     expect(bw.endsWith("bw.exe")).toBe(true);
     expect(loginCommand).toBe(
@@ -1796,8 +1891,8 @@ describe("Windows hosts", () => {
         stdio: "ignore",
       }),
     );
-    yield* secrets.unlock({ password: vault.password });
-    yield* grantProdDb(secrets);
+    yield* secrets.unlock({ accountId: DEFAULT_ACCOUNT_ID, password: vault.password });
+    yield* grantProdDb(secrets, DEFAULT_ACCOUNT_ID);
     return secrets;
   });
 
@@ -1820,7 +1915,7 @@ describe("Windows hosts", () => {
         });
         expect(result.stdout).toBe(`${PROD_DB_PASSWORD.length} [redacted:PROD_DB]\n`);
         expect(Object.keys((yield* readFakeDocker(engine)).containers)).toHaveLength(1);
-        yield* secrets.lock;
+        yield* secrets.lock({ accountId: DEFAULT_ACCOUNT_ID });
         expect((yield* readFakeDocker(engine)).containers).toEqual({});
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -1860,7 +1955,7 @@ describe("Windows hosts", () => {
           oneOff: { names: ["TYPED"], consume: Effect.succeed(["typed-Zx8Cv7Bn6Mq5"]) },
         });
         expect(Object.keys((yield* readFakeDocker(engine)).containers)).toHaveLength(1);
-        yield* secrets.lock;
+        yield* secrets.lock({ accountId: DEFAULT_ACCOUNT_ID });
         expect((yield* readFakeDocker(engine)).containers).toEqual({});
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -1899,8 +1994,16 @@ describe("Windows hosts", () => {
     command: string,
   ) =>
     Effect.gen(function* () {
-      yield* secrets.setCollections({ collectionIds: [INFRA_COLLECTION_ID] });
-      yield* secrets.configure({ saveCollectionId: INFRA_COLLECTION_ID });
+      yield* secrets.setCollections({
+        accountId: DEFAULT_ACCOUNT_ID,
+        collectionIds: [INFRA_COLLECTION_ID],
+      });
+      yield* secrets.configure({
+        defaultSaveDestination: {
+          accountId: DEFAULT_ACCOUNT_ID,
+          collectionId: INFRA_COLLECTION_ID,
+        },
+      });
       return yield* secrets.saveSecret({
         projectId: projectA,
         sessionId: "thread-a",
@@ -1955,7 +2058,11 @@ describe("Windows hosts", () => {
         const secrets = yield* signInOnWindows(bin);
         yield* runAs(secrets, { aliases: ["PROD_DB"], command: "true", cwd: workspace });
         expect(Object.keys((yield* readFakeDocker(engine)).containers)).toHaveLength(1);
-        yield* secrets.updateItem({ itemId: PROD_DB_ITEM_ID, grant: [] });
+        yield* secrets.updateItem({
+          accountId: DEFAULT_ACCOUNT_ID,
+          itemId: PROD_DB_ITEM_ID,
+          grant: [],
+        });
         expect((yield* readFakeDocker(engine)).containers).toEqual({});
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -1989,5 +2096,483 @@ describe("Windows hosts", () => {
           expect(result.stdout).toBe("ran\n");
         }).pipe(Effect.provide(layer));
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("multi-account Bitwarden, collection grants, and save approval", () => {
+  const ORG_B_ID = "9a8b7c6d-5e4f-4a3b-8c2d-1e0f9a8b7c6d";
+  const ORG_B_PROD_COL_ID = "8b7c6d5e-4f3a-4b2c-9d1e-0f9a8b7c6d5e";
+  const ORG_B_RO_COL_ID = "7c6d5e4f-3a2b-4c1d-8e0f-9a8b7c6d5e4f";
+  const ORG_B_DB_ITEM_ID = "6d5e4f3a-2b1c-4d0e-9f8a-7b6c5d4e3f2a";
+  const ORG_B_DB_PASSWORD = "oRgB-Pr0d-Pa55w0rd!9Kp";
+
+  const secondVault = (): FakeVault => ({
+    email: "adam@org-b.example.com",
+    password: "second org passphrase",
+    organizations: [{ id: ORG_B_ID, name: "Org B" }],
+    collections: [
+      { id: ORG_B_PROD_COL_ID, organizationId: ORG_B_ID, name: "Prod" },
+      { id: ORG_B_RO_COL_ID, organizationId: ORG_B_ID, name: "ReadOnly", readOnly: true },
+    ],
+    items: [
+      {
+        id: ORG_B_DB_ITEM_ID,
+        type: 1,
+        name: "Prod DB",
+        login: { username: "orgb-app", password: ORG_B_DB_PASSWORD },
+        collectionIds: [ORG_B_PROD_COL_ID],
+      },
+    ],
+  });
+
+  const signInSecondAccount = Effect.fn("signInSecondAccount")(function* (
+    secrets: SecretsService.SecretsService["Service"],
+    vault: FakeVault = secondVault(),
+  ) {
+    const cli = yield* BitwardenCli.BitwardenCli;
+    const fileSystem = yield* FileSystem.FileSystem;
+    const added = yield* secrets.addAccount({ label: "Org B" });
+    const account = added.accounts.find((candidate) => candidate.label === "Org B");
+    assert(account !== undefined);
+    const dataDirectory = cli.dataDirectoryForAccount(account.id);
+    yield* fileSystem.makeDirectory(dataDirectory, { recursive: true });
+    yield* writeFakeVault(dataDirectory, vault);
+    yield* signInFromTerminal(secrets, account.id);
+    const state = yield* secrets.unlock({ accountId: account.id, password: vault.password });
+    return { accountId: account.id, dataDirectory, vault, state };
+  });
+
+  it.live("migrates a v1 secrets.json file seamlessly into v2 with default account", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-secrets-v1-" });
+      const file = path.join(root, "secrets.json");
+      const v1 = {
+        version: 1,
+        cliPath: "/usr/local/bin/bw",
+        serverUrl: "https://vault.bitwarden.eu",
+        keepUnlocked: true,
+        account: { email: "legacy@example.com", serverUrl: "https://vault.bitwarden.eu" },
+        collections: [
+          {
+            id: INFRA_COLLECTION_ID,
+            organizationId: "0f6a2b54-6f0e-4d9c-9f5a-6b2f3c1d7e01",
+            organizationName: "Acme",
+            name: "Infra",
+          },
+        ],
+        items: [
+          {
+            itemId: PROD_DB_ITEM_ID,
+            name: "Prod DB",
+            kind: "login",
+            username: "app",
+            collectionIds: [INFRA_COLLECTION_ID],
+            alias: "PROD_DB",
+            grant: [projectA],
+          },
+        ],
+        lastSyncedAt: "2026-11-01T00:00:00.000Z",
+        saveCollectionId: INFRA_COLLECTION_ID,
+        sandbox: true,
+      };
+      yield* fileSystem.writeFileString(file, JSON.stringify(v1));
+      const migrated = yield* loadSecretsFile(file);
+      expect(migrated.version).toBe(2);
+      expect(migrated.cliPath).toBe("/usr/local/bin/bw");
+      expect(migrated.sandbox).toBe(true);
+      expect(migrated.defaultSaveDestination).toEqual({
+        accountId: DEFAULT_ACCOUNT_ID,
+        collectionId: INFRA_COLLECTION_ID,
+      });
+      expect(migrated.accounts).toHaveLength(1);
+      expect(migrated.accounts[0]).toMatchObject({
+        id: DEFAULT_ACCOUNT_ID,
+        keepUnlocked: true,
+        serverUrl: "https://vault.bitwarden.eu",
+        account: { email: "legacy@example.com", serverUrl: "https://vault.bitwarden.eu" },
+      });
+      expect(migrated.accounts[0]?.items[0]?.grant).toEqual([projectA]);
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "associates collections from separate Bitwarden accounts with separate projects and isolates locking",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId: accA } = yield* signIn();
+        yield* secrets.updateAccount({ accountId: accA, label: "Org A" });
+        yield* secrets.setCollections({ accountId: accA, collectionIds: [INFRA_COLLECTION_ID] });
+        yield* secrets.updateCollection({
+          accountId: accA,
+          collectionId: INFRA_COLLECTION_ID,
+          grant: [projectA],
+        });
+
+        const { accountId: accB } = yield* signInSecondAccount(secrets);
+        yield* secrets.setCollections({ accountId: accB, collectionIds: [ORG_B_PROD_COL_ID] });
+        yield* secrets.updateCollection({
+          accountId: accB,
+          collectionId: ORG_B_PROD_COL_ID,
+          grant: [projectB],
+        });
+
+        // Both accounts have a secret aliased PROD_DB, and each project resolves its own organization's value.
+        const resA = yield* runAs(secrets, {
+          projectId: projectA,
+          aliases: ["PROD_DB"],
+          command: `test "$PROD_DB" = '${PROD_DB_PASSWORD}' && echo org-a`,
+        });
+        expect(resA.stdout).toBe("org-a\n");
+
+        const resB = yield* runAs(secrets, {
+          projectId: projectB,
+          aliases: ["PROD_DB"],
+          command: `test "$PROD_DB" = '${ORG_B_DB_PASSWORD}' && echo org-b`,
+        });
+        expect(resB.stdout).toBe("org-b\n");
+
+        // Locking Org A leaves Org B ready and usable for project B.
+        yield* secrets.lock({ accountId: accA });
+        expect((yield* secrets.listForProject(projectA)).bitwarden).toBe("locked");
+        expect((yield* secrets.listForProject(projectA)).lockedAccounts).toEqual(["Org A"]);
+        expect((yield* secrets.listForProject(projectB)).bitwarden).toBe("ready");
+        const resBAfterLock = yield* runAs(secrets, {
+          projectId: projectB,
+          aliases: ["PROD_DB"],
+          command: "echo still-works",
+        });
+        expect(resBAfterLock.stdout).toBe("still-works\n");
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live(
+    "fails safely with ambiguous_alias when two accounts expose the same alias to one project",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId: accA } = yield* signIn();
+        yield* secrets.setCollections({ accountId: accA, collectionIds: [INFRA_COLLECTION_ID] });
+        yield* secrets.updateCollection({
+          accountId: accA,
+          collectionId: INFRA_COLLECTION_ID,
+          grant: [projectA],
+        });
+        const { accountId: accB } = yield* signInSecondAccount(secrets);
+        yield* secrets.setCollections({ accountId: accB, collectionIds: [ORG_B_PROD_COL_ID] });
+        yield* secrets.updateCollection({
+          accountId: accB,
+          collectionId: ORG_B_PROD_COL_ID,
+          grant: [projectA],
+        });
+
+        const error = yield* runAs(secrets, {
+          projectId: projectA,
+          aliases: ["PROD_DB"],
+          command: "true",
+        }).pipe(Effect.flip);
+        expect(error).toMatchObject({ reason: "ambiguous_alias", alias: "PROD_DB" });
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live(
+    "approval flow preselects project collection, allows switching account/collection, and retries after read-only failure",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId: accA } = yield* signIn();
+        yield* secrets.updateAccount({ accountId: accA, label: "Org A" });
+        yield* secrets.setCollections({ accountId: accA, collectionIds: [INFRA_COLLECTION_ID] });
+        yield* secrets.updateCollection({
+          accountId: accA,
+          collectionId: INFRA_COLLECTION_ID,
+          grant: [projectA],
+        });
+
+        const { accountId: accB, dataDirectory: dirB } = yield* signInSecondAccount(secrets);
+        yield* secrets.setCollections({
+          accountId: accB,
+          collectionIds: [ORG_B_PROD_COL_ID, ORG_B_RO_COL_ID],
+        });
+
+        const threadId = ThreadId.make("thread-save");
+        const turnItemId = TurnItemId.make("turn-item:fork-secret-save:test-1");
+        const prepared = yield* secrets.prepareSaveApproval({
+          turnItemId,
+          threadId,
+          projectId: projectA,
+          sessionId: "thread-save",
+          cwd: process.cwd(),
+          alias: "STRIPE_KEY",
+          name: "Stripe API Key",
+          kind: "login",
+          username: "stripe",
+          reason: "Needed for billing sync",
+          source: { _tag: "Input" },
+          authorize: Effect.void,
+          stillLive: Effect.succeed(true),
+        });
+
+        // Default preselects Project A's associated collection on Org A.
+        expect(prepared.pending.defaultDestination).toEqual({
+          accountId: accA,
+          collectionId: INFRA_COLLECTION_ID,
+        });
+        expect(prepared.pending.destinations.length).toBe(3);
+
+        // Picking Org B's read-only collection fails cleanly and keeps the pending save open for retry.
+        const roError = yield* secrets
+          .answerPendingSave({
+            threadId,
+            turnItemId,
+            answer: {
+              type: "save",
+              accountId: accB,
+              collectionId: ORG_B_RO_COL_ID,
+              secret: "sk_live_secret_value_1234",
+            },
+          })
+          .pipe(Effect.flip);
+        expect(roError.reason).toBe("save_failed");
+        expect(yield* secrets.getPendingSave({ threadId, turnItemId })).not.toBeNull();
+
+        // Switching to Org B's writable Prod collection succeeds, grants to project A directly, and resolves outcome.
+        const answered = yield* secrets.answerPendingSave({
+          threadId,
+          turnItemId,
+          answer: {
+            type: "save",
+            accountId: accB,
+            collectionId: ORG_B_PROD_COL_ID,
+            secret: "sk_live_secret_value_1234",
+          },
+        });
+        expect(answered).toEqual({
+          status: "saved",
+          alias: "STRIPE_KEY",
+          accountLabel: "Org B",
+          collectionLabel: "Org B / Prod",
+        });
+        const outcome = yield* prepared.awaitOutcome;
+        expect(outcome).toMatchObject({
+          _tag: "Saved",
+          result: {
+            saved: true,
+            alias: "STRIPE_KEY",
+            account: "Org B",
+            collection: "Org B / Prod",
+          },
+        });
+        const stored = (yield* readFakeVault(dirB)).items.find(
+          (item) => item.name === "Stripe API Key",
+        );
+        expect(stored?.login?.password).toBe("sk_live_secret_value_1234");
+        // Immediately usable in project A even though saved to Org B's collection.
+        const run = yield* runAs(secrets, {
+          projectId: projectA,
+          aliases: ["STRIPE_KEY"],
+          command: `test "$STRIPE_KEY" = 'sk_live_secret_value_1234' && echo ok`,
+        });
+        expect(run.stdout).toBe("ok\n");
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live("command-generated save approval does not execute the command when declined", () =>
+    Effect.gen(function* () {
+      const { secrets, accountId } = yield* signIn();
+      yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const tempDir = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-cmd-decline-" });
+      const marker = path.join(tempDir, "ran");
+
+      const threadId = ThreadId.make("thread-cmd");
+      const turnItemId = TurnItemId.make("turn-item:fork-secret-save:cmd-1");
+      const prepared = yield* secrets.prepareSaveApproval({
+        turnItemId,
+        threadId,
+        projectId: projectA,
+        sessionId: "thread-cmd",
+        cwd: tempDir,
+        alias: "GEN_TOKEN",
+        name: "Generated token",
+        kind: "login",
+        username: null,
+        reason: null,
+        source: {
+          _tag: "Command",
+          command: `touch '${marker}' && echo 'generated-token-123456'`,
+          aliases: [],
+          timeout: Duration.seconds(30),
+        },
+        authorize: Effect.void,
+        stillLive: Effect.succeed(true),
+      });
+
+      const declined = yield* secrets.answerPendingSave({
+        threadId,
+        turnItemId,
+        answer: { type: "decline" },
+      });
+      expect(declined.status).toBe("declined");
+      expect(yield* prepared.awaitOutcome).toEqual({ _tag: "Declined" });
+      expect(yield* fileSystem.exists(marker)).toBe(false);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(layerReal),
+      Effect.provideService(HostProcess.Environment, hostEnvironment),
+    ),
+  );
+
+  it.live(
+    "refuses collection-inherited secret when moved in Bitwarden to an ungranted synced collection before resync",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId } = yield* signIn();
+        const cli = yield* BitwardenCli.BitwardenCli;
+        // Sync both Infra and Billing, but only grant Infra to projectA.
+        yield* secrets.setCollections({
+          accountId,
+          collectionIds: [INFRA_COLLECTION_ID, BILLING_COLLECTION_ID],
+        });
+        yield* secrets.updateCollection({
+          accountId,
+          collectionId: INFRA_COLLECTION_ID,
+          grant: [projectA],
+        });
+
+        // Move PROD_DB in the live Bitwarden vault from Infra to Billing without resyncing T3.
+        const dir = cli.dataDirectoryForAccount(accountId);
+        const vault = yield* readFakeVault(dir);
+        const updatedItems = vault.items.map((item) =>
+          item.name === "Prod DB" ? { ...item, collectionIds: [BILLING_COLLECTION_ID] } : item,
+        );
+        yield* writeFakeVault(dir, { ...vault, items: updatedItems });
+
+        const err = yield* runAs(secrets, {
+          projectId: projectA,
+          aliases: ["PROD_DB"],
+          command: "echo should-not-run",
+        }).pipe(Effect.flip);
+        expect(err).toMatchObject({ reason: "item_unavailable" });
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live(
+    "projectToggle updates one project on a collection without clobbering concurrent grants",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId } = yield* signIn();
+        yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+        yield* secrets.updateCollection({
+          accountId,
+          collectionId: INFRA_COLLECTION_ID,
+          projectToggle: { projectId: projectA, granted: true },
+        });
+        yield* secrets.updateCollection({
+          accountId,
+          collectionId: INFRA_COLLECTION_ID,
+          projectToggle: { projectId: projectB, granted: true },
+        });
+        // Removing projectA preserves projectB.
+        const after = yield* secrets.updateCollection({
+          accountId,
+          collectionId: INFRA_COLLECTION_ID,
+          projectToggle: { projectId: projectA, granted: false },
+        });
+        const col = after.accounts[0]?.selectedCollections.find(
+          (c) => c.id === INFRA_COLLECTION_ID,
+        );
+        expect(col?.grant).toEqual([projectB]);
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live(
+    "disabling saving for a project revokes outstanding save cards and refuses late answers",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId } = yield* signIn();
+        yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+        const threadId = ThreadId.make("thread-disable");
+        const turnItemId = TurnItemId.make("turn-item:fork-secret-save:disable-1");
+        const prepared = yield* secrets.prepareSaveApproval({
+          turnItemId,
+          threadId,
+          projectId: projectA,
+          sessionId: "thread-disable",
+          cwd: "/tmp",
+          alias: "LATE_KEY",
+          name: "Late key",
+          kind: "login",
+          username: null,
+          reason: null,
+          source: { _tag: "Input" },
+          authorize: Effect.void,
+          stillLive: Effect.succeed(true),
+        });
+
+        // Admin turns off saving for projectA while card is pending.
+        yield* secrets.setProjectSaveDestination({ projectId: projectA, destination: null });
+        expect(yield* prepared.awaitOutcome).toEqual({ _tag: "Cancelled" });
+        expect(yield* secrets.getPendingSave({ threadId, turnItemId })).toBeNull();
+
+        const lateErr = yield* secrets
+          .answerPendingSave({
+            threadId,
+            turnItemId,
+            answer: {
+              type: "save",
+              accountId,
+              collectionId: INFRA_COLLECTION_ID,
+              secret: "should-not-save",
+            },
+          })
+          .pipe(Effect.flip);
+        expect(lateErr.reason).toBe("pending_save_not_found");
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live("does not leak unrelated locked account labels to a project with no grants", () =>
+    Effect.gen(function* () {
+      const { secrets, accountId } = yield* signIn();
+      yield* secrets.updateAccount({ accountId, label: "Personal Vault" });
+      yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+      yield* secrets.updateCollection({
+        accountId,
+        collectionId: INFRA_COLLECTION_ID,
+        grant: [projectA],
+      });
+      yield* secrets.lock({ accountId });
+
+      // projectA has a collection in this account, so it sees the locked account label.
+      const listA = yield* secrets.listForProject(projectA);
+      expect(listA.bitwarden).toBe("locked");
+      expect(listA.lockedAccounts).toEqual(["Personal Vault"]);
+
+      // projectB has no grants in this account, so it sees generic locked status without account labels.
+      const listB = yield* secrets.listForProject(projectB);
+      expect(listB.bitwarden).toBe("locked");
+      expect(listB.lockedAccounts).toEqual([]);
+    }).pipe(
+      Effect.provide(layerReal),
+      Effect.provideService(HostProcess.Environment, hostEnvironment),
+    ),
   );
 });

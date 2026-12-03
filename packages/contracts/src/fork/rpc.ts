@@ -17,11 +17,20 @@ import {
   ForkHubStatusInput,
 } from "./hub.ts";
 import {
+  ForkSecretPendingSave,
+  ForkSecretsAccountIdInput,
+  ForkSecretsAddAccountInput,
+  ForkSecretsAnswerSaveInput,
+  ForkSecretsAnswerSaveResult,
   ForkSecretsConfigureInput,
   ForkSecretsError,
+  ForkSecretsGetPendingSaveInput,
   ForkSecretsSetCollectionsInput,
+  ForkSecretsSetProjectSaveDestinationInput,
   ForkSecretsState,
   ForkSecretsUnlockInput,
+  ForkSecretsUpdateAccountInput,
+  ForkSecretsUpdateCollectionInput,
   ForkSecretsUpdateItemInput,
 } from "./secrets.ts";
 import {
@@ -38,14 +47,21 @@ import { ForkSideChatError, ForkSideChatPromoteInput } from "./sideChat.ts";
 export const FORK_WS_METHODS = {
   secretsGetState: "forkSecrets.getState",
   secretsConfigure: "forkSecrets.configure",
+  secretsAddAccount: "forkSecrets.addAccount",
+  secretsUpdateAccount: "forkSecrets.updateAccount",
+  secretsRemoveAccount: "forkSecrets.removeAccount",
   secretsUnlock: "forkSecrets.unlock",
   secretsLock: "forkSecrets.lock",
   secretsLogout: "forkSecrets.logout",
   secretsSync: "forkSecrets.sync",
   secretsSetCollections: "forkSecrets.setCollections",
+  secretsUpdateCollection: "forkSecrets.updateCollection",
   secretsUpdateItem: "forkSecrets.updateItem",
+  secretsSetProjectSaveDestination: "forkSecrets.setProjectSaveDestination",
   secretsInstallCli: "forkSecrets.installCli",
   secretsInstallSandbox: "forkSecrets.installSandbox",
+  secretsGetPendingSave: "forkSecrets.getPendingSave",
+  secretsAnswerSave: "forkSecrets.answerSave",
   hubGetStatus: "forkHub.getStatus",
   hubStartLogin: "forkHub.startLogin",
   hubFinishLogin: "forkHub.finishLogin",
@@ -57,6 +73,8 @@ export const FORK_WS_METHODS = {
   sideChatPromote: "forkSideChat.promote",
 } as const;
 
+const SecretsRpcError = Schema.Union([ForkSecretsError, EnvironmentAuthorizationError]);
+
 const secretsRpc = <const Tag extends string, Payload extends Schema.Top>(
   tag: Tag,
   payload: Payload,
@@ -64,7 +82,7 @@ const secretsRpc = <const Tag extends string, Payload extends Schema.Top>(
   Rpc.make(tag, {
     payload,
     success: ForkSecretsState,
-    error: Schema.Union([ForkSecretsError, EnvironmentAuthorizationError]),
+    error: SecretsRpcError,
   });
 
 const EmptyInput = Schema.Struct({});
@@ -78,14 +96,32 @@ const skillsRpc = <const Tag extends string, Payload extends Schema.Top>(
 export const ForkWsRpcGroup = RpcGroup.make(
   secretsRpc(FORK_WS_METHODS.secretsGetState, EmptyInput),
   secretsRpc(FORK_WS_METHODS.secretsConfigure, ForkSecretsConfigureInput),
+  secretsRpc(FORK_WS_METHODS.secretsAddAccount, ForkSecretsAddAccountInput),
+  secretsRpc(FORK_WS_METHODS.secretsUpdateAccount, ForkSecretsUpdateAccountInput),
+  secretsRpc(FORK_WS_METHODS.secretsRemoveAccount, ForkSecretsAccountIdInput),
   secretsRpc(FORK_WS_METHODS.secretsUnlock, ForkSecretsUnlockInput),
-  secretsRpc(FORK_WS_METHODS.secretsLock, EmptyInput),
-  secretsRpc(FORK_WS_METHODS.secretsLogout, EmptyInput),
-  secretsRpc(FORK_WS_METHODS.secretsSync, EmptyInput),
+  secretsRpc(FORK_WS_METHODS.secretsLock, ForkSecretsAccountIdInput),
+  secretsRpc(FORK_WS_METHODS.secretsLogout, ForkSecretsAccountIdInput),
+  secretsRpc(FORK_WS_METHODS.secretsSync, ForkSecretsAccountIdInput),
   secretsRpc(FORK_WS_METHODS.secretsSetCollections, ForkSecretsSetCollectionsInput),
+  secretsRpc(FORK_WS_METHODS.secretsUpdateCollection, ForkSecretsUpdateCollectionInput),
   secretsRpc(FORK_WS_METHODS.secretsUpdateItem, ForkSecretsUpdateItemInput),
+  secretsRpc(
+    FORK_WS_METHODS.secretsSetProjectSaveDestination,
+    ForkSecretsSetProjectSaveDestinationInput,
+  ),
   secretsRpc(FORK_WS_METHODS.secretsInstallCli, EmptyInput),
   secretsRpc(FORK_WS_METHODS.secretsInstallSandbox, EmptyInput),
+  Rpc.make(FORK_WS_METHODS.secretsGetPendingSave, {
+    payload: ForkSecretsGetPendingSaveInput,
+    success: Schema.NullOr(ForkSecretPendingSave),
+    error: SecretsRpcError,
+  }),
+  Rpc.make(FORK_WS_METHODS.secretsAnswerSave, {
+    payload: ForkSecretsAnswerSaveInput,
+    success: ForkSecretsAnswerSaveResult,
+    error: SecretsRpcError,
+  }),
   Rpc.make(FORK_WS_METHODS.hubGetStatus, {
     payload: ForkHubStatusInput,
     success: ForkHubStatus,
@@ -120,14 +156,20 @@ export const ForkWsRpcGroup = RpcGroup.make(
 /** Mutations, so clients can gate controls on the same scope the server enforces. */
 export const FORK_CLIENT_GUARDED_RPC_SCOPES = {
   [FORK_WS_METHODS.secretsConfigure]: AuthSettingsWriteScope,
+  [FORK_WS_METHODS.secretsAddAccount]: AuthSettingsWriteScope,
+  [FORK_WS_METHODS.secretsUpdateAccount]: AuthSettingsWriteScope,
+  [FORK_WS_METHODS.secretsRemoveAccount]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsUnlock]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsLock]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsLogout]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsSync]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsSetCollections]: AuthSettingsWriteScope,
+  [FORK_WS_METHODS.secretsUpdateCollection]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsUpdateItem]: AuthSettingsWriteScope,
+  [FORK_WS_METHODS.secretsSetProjectSaveDestination]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsInstallCli]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsInstallSandbox]: AuthSettingsWriteScope,
+  [FORK_WS_METHODS.secretsAnswerSave]: AuthOrchestrationOperateScope,
   [FORK_WS_METHODS.hubStartLogin]: AuthProvidersManageScope,
   [FORK_WS_METHODS.hubFinishLogin]: AuthProvidersManageScope,
   [FORK_WS_METHODS.skillsConfigure]: AuthSettingsWriteScope,
@@ -139,6 +181,7 @@ export const FORK_CLIENT_GUARDED_RPC_SCOPES = {
 /** Reads, kept out of the client-guarded map because query atoms refuse guarded tags. */
 export const FORK_RPC_REQUIRED_SCOPES = {
   [FORK_WS_METHODS.secretsGetState]: AuthSettingsWriteScope,
+  [FORK_WS_METHODS.secretsGetPendingSave]: AuthOrchestrationOperateScope,
   [FORK_WS_METHODS.hubGetStatus]: AuthProvidersManageScope,
   [FORK_WS_METHODS.skillsGetState]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.skillsRead]: AuthSettingsWriteScope,

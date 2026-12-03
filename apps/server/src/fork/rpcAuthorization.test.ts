@@ -14,7 +14,7 @@ import * as RpcTest from "effect/rpc/RpcTest";
 import * as RpcAuthorization from "../auth/RpcAuthorization.ts";
 
 const state: ForkSecretsState = {
-  status: "locked",
+  cliStatus: "ready",
   cli: {
     path: "/usr/local/bin/bw",
     version: "2026.10.0",
@@ -22,25 +22,27 @@ const state: ForkSecretsState = {
     managed: false,
     installVersion: "2026.10.0",
   },
-  account: null,
-  serverUrl: null,
-  loginCommand: null,
-  availableCollections: [],
-  selectedCollections: [],
-  items: [],
-  lastSyncedAt: null,
-  keepUnlocked: false,
-  saveCollectionId: null,
+  accounts: [],
+  defaultSaveDestination: null,
+  projectSaveDestinations: {},
   secureCommandsSupported: true,
   sandbox: { enabled: false, path: null, version: null, managed: false, installVersion: "0.80.0" },
 };
 
+const OPERATE_SCOPED_SECRETS_METHODS = new Set<string>([
+  FORK_WS_METHODS.secretsGetPendingSave,
+  FORK_WS_METHODS.secretsAnswerSave,
+]);
+
 describe("fork RPC authorization", () => {
-  it("requires settings permission for every secrets method", () => {
+  it("requires settings permission for admin secrets methods and operate permission for save card prompts", () => {
     for (const method of Object.values(FORK_WS_METHODS).filter((m) =>
       m.startsWith("forkSecrets."),
     )) {
-      expect(RpcAuthorization.RPC_REQUIRED_SCOPES[method]).toBe(AuthSettingsWriteScope);
+      const expected = OPERATE_SCOPED_SECRETS_METHODS.has(method)
+        ? AuthOrchestrationOperateScope
+        : AuthSettingsWriteScope;
+      expect(RpcAuthorization.RPC_REQUIRED_SCOPES[method]).toBe(expected);
     }
   });
 
@@ -81,14 +83,17 @@ describe("fork RPC authorization", () => {
         ),
       );
       expect(
-        yield* operator[FORK_WS_METHODS.secretsUnlock]({ password: "master" }).pipe(Effect.flip),
+        yield* operator[FORK_WS_METHODS.secretsUnlock]({
+          accountId: "default",
+          password: "master",
+        }).pipe(Effect.flip),
       ).toMatchObject({ requiredPermission: AuthSettingsWriteScope });
       expect(unlocks).toEqual([]);
 
       const admin = yield* RpcTest.makeClient(group).pipe(
         Effect.provide(Layer.merge(handler, RpcAuthorization.layer([AuthSettingsWriteScope]))),
       );
-      yield* admin[FORK_WS_METHODS.secretsUnlock]({ password: "master" });
+      yield* admin[FORK_WS_METHODS.secretsUnlock]({ accountId: "default", password: "master" });
       expect(unlocks).toEqual(["master"]);
     }).pipe(Effect.scoped),
   );

@@ -1,13 +1,16 @@
 /**
  * The fork's secrets catalog, persisted as JSON beside the server state
  * instead of in the database, so upstream migrations stay untouched. It holds
- * metadata only: item names, usernames, aliases, and grants.
+ * metadata only: account info, collections with project grants, item names,
+ * usernames, aliases, and grants.
  */
 import {
   ForkSecretItem,
   ForkSecretsAccount,
   ForkSecretsCollection,
   ForkSecretsError,
+  ForkSecretsSaveDestination,
+  ProjectId,
   forkSecretAliasFromName,
   isValidForkSecretAlias,
   FORK_SECRET_ALIAS_MAX_LENGTH,
@@ -22,48 +25,127 @@ import * as Schema from "effect/Schema";
 
 import type { BitwardenItem } from "./BitwardenCli.ts";
 
-export const SecretsFile = Schema.Struct({
-  version: Schema.Literal(1),
-  cliPath: Schema.NullOr(Schema.String),
+/** Legacy single-account id, preserving `<stateDir>/bitwarden-cli` and its persisted session. */
+export const DEFAULT_ACCOUNT_ID = "default";
+
+export const SecretsAccountRecord = Schema.Struct({
+  id: Schema.String,
+  label: Schema.NullOr(Schema.String),
   serverUrl: Schema.NullOr(Schema.String),
   keepUnlocked: Schema.Boolean,
-  /** The account the catalog belongs to; another account starts a fresh catalog. */
+  /** The Bitwarden identity last seen for this slot; a different email resets its catalog. */
   account: Schema.NullOr(ForkSecretsAccount),
   collections: Schema.Array(ForkSecretsCollection),
   items: Schema.Array(ForkSecretItem),
   lastSyncedAt: Schema.NullOr(Schema.String),
-  /** Where agents' `save_secret` creates items; null turns saving off. */
-  saveCollectionId: Schema.NullOr(Schema.String).pipe(
-    Schema.withDecodingDefaultKey(Effect.succeed(null)),
-  ),
-  /** Whether secret-backed commands run inside nono. A host setting, kept across accounts. */
-  sandbox: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
 });
-export type SecretsFile = typeof SecretsFile.Type;
+export type SecretsAccountRecord = typeof SecretsAccountRecord.Type;
 
-export const EMPTY_SECRETS_FILE: SecretsFile = {
-  version: 1,
-  cliPath: null,
-  serverUrl: null,
-  keepUnlocked: false,
+export const emptyAccountRecord = (input: {
+  readonly id: string;
+  readonly label?: string | null;
+  readonly serverUrl?: string | null;
+  readonly keepUnlocked?: boolean;
+}): SecretsAccountRecord => ({
+  id: input.id,
+  label: input.label ?? null,
+  serverUrl: input.serverUrl ?? null,
+  keepUnlocked: input.keepUnlocked ?? false,
   account: null,
   collections: [],
   items: [],
   lastSyncedAt: null,
-  saveCollectionId: null,
+});
+
+const SecretsFileV1 = Schema.Struct({
+  version: Schema.Literal(1),
+  cliPath: Schema.NullOr(Schema.String),
+  serverUrl: Schema.NullOr(Schema.String),
+  keepUnlocked: Schema.Boolean,
+  account: Schema.NullOr(ForkSecretsAccount),
+  collections: Schema.Array(ForkSecretsCollection),
+  items: Schema.Array(ForkSecretItem),
+  lastSyncedAt: Schema.NullOr(Schema.String),
+  saveCollectionId: Schema.NullOr(Schema.String).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(null)),
+  ),
+  sandbox: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+});
+type SecretsFileV1 = typeof SecretsFileV1.Type;
+
+export const SecretsFile = Schema.Struct({
+  version: Schema.Literal(2),
+  cliPath: Schema.NullOr(Schema.String),
+  /** Whether secret-backed commands run inside nono. A host setting, kept across accounts. */
+  sandbox: Schema.Boolean.pipe(Schema.withDecodingDefaultKey(Effect.succeed(false))),
+  accounts: Schema.Array(SecretsAccountRecord),
+  /** Host fallback save target when a project has no explicit override or associated collection. */
+  defaultSaveDestination: Schema.NullOr(ForkSecretsSaveDestination).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed(null)),
+  ),
+  /** Per-project save destination overrides (`null` disables saving for that project). */
+  projectSaveDestinations: Schema.Record(ProjectId, Schema.NullOr(ForkSecretsSaveDestination)).pipe(
+    Schema.withDecodingDefaultKey(Effect.succeed({})),
+  ),
+});
+export type SecretsFile = typeof SecretsFile.Type;
+
+const EMPTY_SECRETS_FILE: SecretsFile = {
+  version: 2,
+  cliPath: null,
   sandbox: false,
+  accounts: [],
+  defaultSaveDestination: null,
+  projectSaveDestinations: {},
 };
 
-const SecretsFileJson = Schema.fromJsonString(SecretsFile);
-const decodeSecretsFile = Schema.decodeUnknownOption(SecretsFileJson);
-const encodeSecretsFile = Schema.encodeSync(SecretsFileJson);
+const migrateV1 = (v1: SecretsFileV1): SecretsFile => {
+  const hasAccountState =
+    v1.account !== null ||
+    v1.collections.length > 0 ||
+    v1.items.length > 0 ||
+    v1.serverUrl !== null ||
+    v1.keepUnlocked ||
+    v1.saveCollectionId !== null;
+  const accounts: ReadonlyArray<SecretsAccountRecord> = hasAccountState
+    ? [
+        {
+          id: DEFAULT_ACCOUNT_ID,
+          label: null,
+          serverUrl: v1.serverUrl,
+          keepUnlocked: v1.keepUnlocked,
+          account: v1.account,
+          collections: v1.collections,
+          items: v1.items,
+          lastSyncedAt: v1.lastSyncedAt,
+        },
+      ]
+    : [];
+  const defaultSaveDestination =
+    hasAccountState && v1.saveCollectionId !== null
+      ? { accountId: DEFAULT_ACCOUNT_ID, collectionId: v1.saveCollectionId }
+      : null;
+  return {
+    version: 2,
+    cliPath: v1.cliPath,
+    sandbox: v1.sandbox,
+    accounts,
+    defaultSaveDestination,
+    projectSaveDestinations: {},
+  };
+};
+
+const SecretsFileAnyJson = Schema.fromJsonString(Schema.Union([SecretsFile, SecretsFileV1]));
+const SecretsFileV2Json = Schema.fromJsonString(SecretsFile);
+const decodeSecretsFileAny = Schema.decodeUnknownOption(SecretsFileAnyJson);
+const encodeSecretsFile = Schema.encodeSync(SecretsFileV2Json);
 
 const withSuffix = (base: string, suffix: number) => {
   const tail = `_${suffix}`;
   return `${base.slice(0, FORK_SECRET_ALIAS_MAX_LENGTH - tail.length).replace(/_+$/, "")}${tail}`;
 };
 
-/** A valid alias for `name` that no other secret uses. */
+/** A valid alias for `name` that no other secret in `taken` uses. */
 export const uniqueAlias = (name: string, taken: ReadonlySet<string>): string => {
   const derived = forkSecretAliasFromName(name);
   const base = isValidForkSecretAlias(derived)
@@ -79,8 +161,8 @@ export const uniqueAlias = (name: string, taken: ReadonlySet<string>): string =>
 };
 
 /**
- * Items keep their alias and grant by Bitwarden id. New items start with no
- * grant, so syncing never gives an agent anything on its own.
+ * Items keep their alias and grant by Bitwarden id within an account. New items
+ * start with no direct grant (though they inherit grants from any associated collection).
  */
 export const mergeSyncedItems = (
   current: ReadonlyArray<ForkSecretItem>,
@@ -109,12 +191,32 @@ export const mergeSyncedItems = (
     );
 };
 
+/** Selected collections keep their project grants across syncs. */
+export const mergeSyncedCollections = (
+  current: ReadonlyArray<ForkSecretsCollection>,
+  available: ReadonlyArray<ForkSecretsCollection>,
+  selectedIds: ReadonlyArray<string>,
+): ReadonlyArray<ForkSecretsCollection> => {
+  const previousGrants = new Map(
+    current.map((collection) => [collection.id, collection.grant] as const),
+  );
+  const availableById = new Map(available.map((collection) => [collection.id, collection]));
+  return selectedIds.flatMap((id) => {
+    const found = availableById.get(id);
+    if (found === undefined) return [];
+    const grant = previousGrants.get(id);
+    return [grant === undefined ? found : { ...found, grant }];
+  });
+};
+
 export const loadSecretsFile = Effect.fn("SecretsState.load")(function* (filePath: string) {
   const fileSystem = yield* FileSystem.FileSystem;
   const text = yield* fileSystem.readFileString(filePath).pipe(Effect.option);
   if (Option.isNone(text)) return EMPTY_SECRETS_FILE;
-  const decoded = decodeSecretsFile(text.value);
-  if (Option.isSome(decoded)) return decoded.value;
+  const decoded = decodeSecretsFileAny(text.value);
+  if (Option.isSome(decoded)) {
+    return decoded.value.version === 1 ? migrateV1(decoded.value) : decoded.value;
+  }
   // Keep the unreadable file for inspection instead of overwriting it on the next save.
   const aside = `${filePath}.corrupt-${yield* Clock.currentTimeMillis}`;
   yield* fileSystem.rename(filePath, aside).pipe(Effect.ignore);

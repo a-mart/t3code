@@ -47,6 +47,14 @@ import { Input } from "../ui/input";
 import { InputGroup, InputGroupAddon, InputGroupInput } from "../ui/input-group";
 import { SecretSourceSelect } from "../settings/SecretSourceInput";
 import { WorkLogRow } from "./WorkLog";
+import {
+  ForkOneTimeAnsweredLabel,
+  ForkOneTimeSecretBadge,
+  ForkOneTimeSecretButtonLabel,
+  ForkOneTimeSecretPrivacyNote,
+  ForkSaveSecretCard,
+  isForkSecretSaveTurnItemId,
+} from "../../fork/secrets/ForkSecretRequestCard"; // fork:
 
 export function SecretRequestCard(props: {
   readonly environmentId: EnvironmentId;
@@ -55,6 +63,7 @@ export function SecretRequestCard(props: {
 }) {
   const { item } = props;
   const messages = useMessages();
+  if (isForkSecretSaveTurnItemId(item.id)) return <ForkSaveSecretCard {...props} />; // fork:
   const display = secretRequestDisplay(item, props.visibility, messages);
   if (display.kind === "answered" || display.kind === "pending-elsewhere") {
     const Icon =
@@ -69,7 +78,17 @@ export function SecretRequestCard(props: {
         icon={<Icon className="size-3.5 text-icon-muted" aria-hidden />}
         label={
           <>
-            {item.label} · {display.label}
+            {item.label} ·{" "}
+            {display.kind === "answered" ? (
+              <ForkOneTimeAnsweredLabel
+                delivery={item.delivery}
+                outcome={display.outcome}
+                fallback={display.label}
+              />
+            ) : (
+              display.label
+            )}{" "}
+            {/* fork: */}
           </>
         }
       />
@@ -181,7 +200,7 @@ function PendingSecretRequestForm(props: {
   );
   const saveButton = (
     <Button type="submit" disabled={submitting || !canSave}>
-      <T>Save securely</T>
+      <ForkOneTimeSecretButtonLabel delivery={item.delivery} /> {/* fork: */}
     </Button>
   );
 
@@ -203,6 +222,9 @@ function PendingSecretRequestForm(props: {
       }}
     >
       <div className="flex min-w-0 flex-col gap-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <ForkOneTimeSecretBadge delivery={item.delivery} /> {/* fork: */}
+        </div>
         {multiple ? (
           <p className="text-sm font-medium text-foreground">{item.label}</p>
         ) : (
@@ -285,7 +307,11 @@ function PendingSecretRequestForm(props: {
           className="flex min-w-0 grow basis-52 items-center gap-1.5 text-xs text-muted-foreground"
         >
           <ShieldCheckIcon className="size-3.5 shrink-0" aria-hidden />
-          {secretRequestPrivacyNote(item, messages)}
+          <ForkOneTimeSecretPrivacyNote
+            delivery={item.delivery}
+            fallback={secretRequestPrivacyNote(item, messages)}
+          />{" "}
+          {/* fork: */}
         </p>
         <div className="ms-auto flex shrink-0 items-center gap-2">
           <Button
