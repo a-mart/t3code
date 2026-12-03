@@ -8,6 +8,7 @@ import {
   type ForkSecretsSetCollectionsInput,
   type ForkSecretsUnlockInput,
   type ForkSecretsUpdateItemInput,
+  type ForkSideChatPromoteInput,
   type ForkSkillsConfigureInput,
   type ForkSkillsDeleteInput,
   type ForkSkillsError,
@@ -20,6 +21,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
 import * as HubApi from "./hub/hubApi.ts";
 import * as SecretsService from "./secrets/SecretsService.ts";
+import * as SideChatPromotion from "./sideChat/SideChatPromotion.ts";
 import * as SkillsService from "./skills/SkillsService.ts";
 
 /** Fork WebSocket handlers, spread into the handler object in `ws.ts`. */
@@ -29,6 +31,7 @@ export const handlers = Effect.gen(function* () {
   const service = yield* Effect.serviceOption(SecretsService.SecretsService);
   const skillsService = yield* Effect.serviceOption(SkillsService.SkillsService);
   const usageLimitSources = yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources);
+  const sideChatPromotion = yield* Effect.serviceOption(SideChatPromotion.SideChatPromotion);
   const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
   const hub = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Option.match(httpClient, {
@@ -50,6 +53,11 @@ export const handlers = Effect.gen(function* () {
       onSome: run,
     });
   return {
+    [FORK_WS_METHODS.sideChatPromote]: (input: ForkSideChatPromoteInput) =>
+      Option.match(sideChatPromotion, {
+        onNone: () => Effect.die(new Error("Side chat promotion isn't running on this server.")),
+        onSome: (promotion) => promotion.promote(input.threadId).pipe(Effect.as({})),
+      }),
     [FORK_WS_METHODS.skillsGetState]: () => skills((s) => s.getState),
     [FORK_WS_METHODS.skillsConfigure]: (input: ForkSkillsConfigureInput) =>
       skills((s) => s.configure(input)),

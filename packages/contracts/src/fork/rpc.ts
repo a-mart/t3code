@@ -3,6 +3,7 @@ import * as Rpc from "effect/rpc/Rpc";
 import * as RpcGroup from "effect/rpc/RpcGroup";
 
 import {
+  AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   EnvironmentAuthorizationError,
@@ -31,6 +32,7 @@ import {
   ForkSkillsReadResult,
   ForkSkillsState,
 } from "./skills.ts";
+import { ForkSideChatError, ForkSideChatPromoteInput } from "./sideChat.ts";
 
 /** Fork-only WebSocket methods. Upstream clients never call them. */
 export const FORK_WS_METHODS = {
@@ -52,6 +54,7 @@ export const FORK_WS_METHODS = {
   skillsSync: "forkSkills.sync",
   skillsRead: "forkSkills.read",
   skillsDelete: "forkSkills.deleteGlobal",
+  sideChatPromote: "forkSideChat.promote",
 } as const;
 
 const secretsRpc = <const Tag extends string, Payload extends Schema.Top>(
@@ -107,6 +110,11 @@ export const ForkWsRpcGroup = RpcGroup.make(
     success: ForkSkillsReadResult,
     error: SkillsRpcError,
   }),
+  Rpc.make(FORK_WS_METHODS.sideChatPromote, {
+    payload: ForkSideChatPromoteInput,
+    success: Schema.Struct({}),
+    error: Schema.Union([ForkSideChatError, EnvironmentAuthorizationError]),
+  }),
 );
 
 /** Mutations, so clients can gate controls on the same scope the server enforces. */
@@ -125,6 +133,7 @@ export const FORK_CLIENT_GUARDED_RPC_SCOPES = {
   [FORK_WS_METHODS.skillsConfigure]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.skillsSync]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.skillsDelete]: AuthSettingsWriteScope,
+  [FORK_WS_METHODS.sideChatPromote]: AuthOrchestrationOperateScope,
 } as const;
 
 /** Reads, kept out of the client-guarded map because query atoms refuse guarded tags. */

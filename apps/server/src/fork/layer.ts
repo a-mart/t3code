@@ -1,10 +1,16 @@
+import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Layer from "effect/Layer";
+
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import * as OrchestrationRuntime from "../orchestration-v2/runtimeLayer.ts";
+import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 
 import * as BitwardenCli from "./secrets/BitwardenCli.ts";
 import * as DockerRunner from "./secrets/DockerRunner.ts";
 import * as Nono from "./secrets/Nono.ts";
 import * as SecretsService from "./secrets/SecretsService.ts";
 import * as SecureExec from "./secrets/SecureExec.ts";
+import * as SideChatPromotion from "./sideChat/SideChatPromotion.ts";
 import * as SkillsService from "./skills/SkillsService.ts";
 
 /**
@@ -20,7 +26,21 @@ export const layer = SecretsService.layer.pipe(
 );
 
 /**
- * Fork services that need the provider registry and settings, which sit above
- * `layer` in `server.ts`. Provided with the runtime core services instead.
+ * Fork services that need the provider registry, settings, or orchestration,
+ * which sit above `layer` in `server.ts`. Provided with the runtime core services
+ * instead. Layers memoize by reference, so these share the orchestrator's thread
+ * locks and event sink.
  */
-export const runtimeLayer = SkillsService.layer;
+export const runtimeLayer = Layer.mergeAll(
+  SkillsService.layer,
+  SideChatPromotion.layer.pipe(
+    Layer.provide(
+      Layer.mergeAll(
+        ProjectionStore.layer,
+        OrchestrationRuntime.layerEventSink,
+        IdAllocator.layer,
+        ThreadCommandExecutor.layer,
+      ),
+    ),
+  ),
+);

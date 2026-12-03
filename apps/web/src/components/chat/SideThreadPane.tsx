@@ -40,6 +40,7 @@ import { toastManager } from "../ui/toast";
 import { BackgroundThreadContext } from "./backgroundThread";
 import { closeThreadFindIn } from "./threadFindStore";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { MoveSideChatToSidebarButton } from "../../fork/sideChat/MoveSideChatToSidebarButton"; // fork:
 
 /**
  * A side chat or a subagent as a tab: the thread's own chat, which decides its bottom, the
@@ -177,6 +178,12 @@ export default function SideThreadPane(props: {
                 : gt("Available after the first message.")
             }
             side="bottom"
+          />
+          {/* fork: side chat promotion */}
+          <MoveSideChatToSidebarButton
+            parentRef={parentRef}
+            surface={surface}
+            disabled={!canOperate || !canAddToChat}
           />
           <Button
             variant="ghost"
