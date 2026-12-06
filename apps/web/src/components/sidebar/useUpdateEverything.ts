@@ -18,6 +18,7 @@ import { useAtomCommand } from "~/state/use-atom-command";
 import { getProviderUpdateRunOutcome } from "../ProviderUpdateLaunchNotification.logic";
 import { useProviderUpdates } from "../ProviderUpdatesAction";
 import { canUpdateServer, type ServerUpdateOutcome, useServerUpdate } from "../ServerUpdateAction";
+import { FORK_RELEASES_OFF_NPM } from "../../fork/releases"; // fork:
 import {
   type ChannelSwitchRelease,
   closeFinishedUpdateRun,
@@ -87,7 +88,8 @@ export function useUpdateEverything(
   // ahead of it. Preview builds have no registry track. A managed fleet can install from an update
   // mirror that trails the registry, so it keeps the version this app found.
   const registry = useAtomValue(
-    lookUpNewest &&
+    !FORK_RELEASES_OFF_NPM && // fork: npm has upstream's releases, which fork hosts can't download
+      lookUpNewest &&
       localUpdateVersion !== null &&
       cliReleaseChannelOf(APP_VERSION) !== "preview" &&
       machines.every((machine) => machine.serverConfig?.managedPolicy === undefined)
