@@ -227,6 +227,7 @@ export function ComposerControlsBar(props: {
       effortColumn={<ComposerEffortColumn traits={traitsInput} />}
       footer={
         <ComposerPickerFooter
+          environmentId={environmentId} // fork:
           traits={traitsInput}
           runtimeMode={compatibleRuntimeMode}
           runtimeModeOptions={compatibleRuntimeModeOptions}
