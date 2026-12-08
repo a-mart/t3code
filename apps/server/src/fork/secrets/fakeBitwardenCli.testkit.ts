@@ -98,7 +98,7 @@ switch (args[0]) {
     requireUnlocked();
     if (args[1] === "organizations") out(vault.organizations);
     if (args[1] === "collections") out(vault.collections);
-    if (args[1] === "folders") out([...(vault.folders || []), { object: "folder", id: null, name: "No Folder" }]);
+    if (args[1] === "folders") out([...(vault.folders || []), { object: "my-folder", id: "", name: "No Folder" }]);
     if (args[1] === "items") {
       const colIdx = args.indexOf("--collectionid");
       if (colIdx !== -1) {

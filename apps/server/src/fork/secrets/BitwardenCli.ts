@@ -273,7 +273,7 @@ const providerId = (value: unknown): Effect.Effect<string, ForkSecretsError> =>
     : Effect.fail(failure("bad_response"));
 
 const optionalProviderId = (value: unknown): Effect.Effect<string | null, ForkSecretsError> =>
-  value === null || value === undefined ? Effect.succeed(null) : providerId(value);
+  value === null || value === undefined || value === "" ? Effect.succeed(null) : providerId(value);
 
 const providerIds = (value: unknown): Effect.Effect<ReadonlyArray<string>, ForkSecretsError> =>
   value === null || value === undefined
@@ -748,9 +748,9 @@ const make = Effect.gen(function* () {
       for (const entry of entries) {
         const record = asRecord(entry);
         if (record === undefined) return yield* failure("bad_response");
-        // Bitwarden always includes a synthetic `{ id: null, name: "No Folder" }` entry.
-        if (record.id === null || record.id === undefined) continue;
-        const id = yield* providerId(record.id);
+        // Bitwarden includes a synthetic "No Folder" entry with id `""` (or `null` in older CLIs).
+        const id = yield* optionalProviderId(record.id);
+        if (id === null) continue;
         folders.push({ id, name: optionalText(record.name) ?? "Untitled folder" });
       }
       return folders.toSorted(
