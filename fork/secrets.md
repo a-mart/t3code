@@ -26,13 +26,14 @@ This is the Bitwarden Password Manager, not Bitwarden Secrets Manager.
    command is for PowerShell. For an SSO account, add `--sso` after `login`. Select **Check again**,
    then unlock with that account's master password. Repeat **Add account** for additional
    Bitwarden accounts or organizations.
-4. Under each unlocked account's **Synced collections**, check the collections to sync and select
-   **Save and sync**. Logins share their password, secure notes their text, and SSH keys their
-   private key.
-5. Associate each synced collection with one or more T3 projects (or **All projects**) using its
-   project menu, or from **Settings → Projects → [Project] → Bitwarden secrets**. Every secret in
-   an associated collection is granted to those projects automatically, including new items added
-   in Bitwarden after a sync. You can still grant or rename individual secrets under **Secrets**.
+4. Under each unlocked account's **Synced collections & folders**, check the organization
+   collections or personal vault folders to sync and select **Save and sync**. Logins share their
+   password, secure notes their text, and SSH keys their private key.
+5. Associate each synced collection or folder with one or more T3 projects (or **All projects**)
+   using its project menu, or from **Settings → Projects → [Project] → Bitwarden secrets**. Every
+   secret in an associated collection or folder is granted to those projects automatically,
+   including new items added in Bitwarden after a sync. You can still grant or rename individual
+   secrets under **Secrets**.
 6. Under **How agents use secrets**, you can optionally pick a default save destination (host-wide
    or per project). Every net-new `save_secret` opens an approval card in chat showing the item
    details and preselected account & collection, where you can confirm or choose another unlocked

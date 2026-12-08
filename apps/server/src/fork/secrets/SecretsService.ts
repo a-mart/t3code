@@ -196,13 +196,13 @@ export class SecureCommandError extends Schema.TaggedError<SecureCommandError>()
       case "alias_taken":
         return `A secret in that Bitwarden account already uses the alias ${alias}. Pick another alias, or use that secret.`;
       case "save_not_configured":
-        return "Agents can't save secrets to Bitwarden for this project yet. Ask the user to unlock a Bitwarden account with a synced collection (or enable saving for this project) in Settings → Secrets.";
+        return "Agents can't save secrets to Bitwarden for this project yet. Ask the user to unlock a Bitwarden account with a synced collection or folder (or enable saving for this project) in Settings → Secrets.";
       case "value_empty":
         return "The value is empty, so nothing was saved.";
       case "value_multiline":
         return `${alias} spans more than one line, which a login password can't hold. Save it with type note.`;
       case "save_failed":
-        return "Bitwarden didn't save the secret. Ask the user to check that the account can edit items in the chosen collection.";
+        return "Bitwarden didn't save the secret. Ask the user to check that the account can edit items in the chosen collection or folder.";
       case "save_interrupted":
         return "Bitwarden was locked or signed out, or the target collection changed, before the secret was stored, so nothing was saved. Retry once the user has unlocked it.";
       case "sandbox_unavailable":
@@ -602,6 +602,21 @@ const accountDisplayName = (record: SecretsAccountRecord, runtime?: AccountRunti
     email: runtime?.account?.email ?? record.account?.email ?? null,
   });
 
+const partitionContainers = (
+  containers: ReadonlyArray<ForkSecretsCollection>,
+): {
+  readonly collectionIds: ReadonlyArray<string>;
+  readonly folderIds: ReadonlyArray<string>;
+} => {
+  const collectionIds: Array<string> = [];
+  const folderIds: Array<string> = [];
+  for (const container of containers) {
+    if (container.kind === "folder") folderIds.push(container.id);
+    else collectionIds.push(container.id);
+  }
+  return { collectionIds, folderIds };
+};
+
 const findDestinationCollection = (
   file: SecretsFile,
   destination: ForkSecretsSaveDestination | null | undefined,
@@ -678,6 +693,7 @@ const buildSaveOptions = (
         accountLabel: label,
         accountEmail: email,
         collectionId: collection.id,
+        ...(collection.kind === undefined ? {} : { collectionKind: collection.kind }),
         organizationName: collection.organizationName,
         collectionName: collection.name,
         associatedWithProject: forkSecretCollectionGrantIncludes(collection, projectId),
@@ -748,6 +764,7 @@ const formatFallbackSaveReason = (input: {
       : `Bitwarden (${input.destination.accountLabel} · ${forkSecretCollectionLabel({
           name: input.destination.collectionName,
           organizationName: input.destination.organizationName,
+          kind: input.destination.collectionKind,
         })})`;
   const prefix =
     input.mode === "command"
@@ -897,20 +914,48 @@ const make = Effect.gen(function* () {
     session: Session,
     dataDirectory: string,
   ) {
-    const [organizations, collections] = yield* Effect.all([
+    const [organizations, collections, folders] = yield* Effect.all([
       cli.listOrganizations(session.executable, session.key, dataDirectory),
       cli.listCollections(session.executable, session.key, dataDirectory),
+      cli.listFolders(session.executable, session.key, dataDirectory),
     ]);
     const names = new Map(
       organizations.map((organization) => [organization.id, organization.name]),
     );
-    return collections.map((collection): ForkSecretsCollection => ({
+    const personalFolders: ReadonlyArray<ForkSecretsCollection> = folders.map((folder) => ({
+      id: folder.id,
+      kind: "folder",
+      organizationId: "",
+      organizationName: null,
+      name: folder.name,
+    }));
+    const orgCollections: ReadonlyArray<ForkSecretsCollection> = collections.map((collection) => ({
       id: collection.id,
+      kind: "collection",
       organizationId: collection.organizationId,
       organizationName: names.get(collection.organizationId) ?? null,
       name: collection.name,
     }));
+    return [...personalFolders, ...orgCollections];
   });
+
+  const listSelectedItems = (
+    session: Session,
+    available: ReadonlyArray<ForkSecretsCollection>,
+    selectedIds: ReadonlyArray<string>,
+    dataDirectory: string,
+  ) => {
+    const byId = new Map(available.map((collection) => [collection.id, collection]));
+    const targets = partitionContainers(
+      selectedIds.flatMap((id) => {
+        const found = byId.get(id);
+        return found === undefined ? [] : [found];
+      }),
+    );
+    return targets.collectionIds.length === 0 && targets.folderIds.length === 0
+      ? Effect.succeed([] as ReadonlyArray<BitwardenCli.BitwardenItem>)
+      : cli.listItems(session.executable, session.key, targets, dataDirectory);
+  };
 
   /**
    * Applies a refreshed view of one account's vault: collection names (preserving collection
@@ -1140,10 +1185,7 @@ const make = Effect.gen(function* () {
       record.account === null ||
       (record.account.email === account.email && record.account.serverUrl === account.serverUrl);
     const selectedIds = sameIdentity ? record.collections.map((collection) => collection.id) : [];
-    const items =
-      selectedIds.length === 0
-        ? []
-        : yield* cli.listItems(executable, key, selectedIds, dataDirectory);
+    const items = yield* listSelectedItems(session, available, selectedIds, dataDirectory);
     const now = DateTime.formatIso(yield* DateTime.now);
     const keepUnlocked = yield* SynchronizedRef.modifyEffect(state, (current) =>
       Effect.gen(function* () {
@@ -1507,10 +1549,7 @@ const make = Effect.gen(function* () {
           const before = yield* SynchronizedRef.get(state);
           const record = yield* requireAccountRecord(before, input.accountId);
           const selectedIds = record.collections.map((collection) => collection.id);
-          const items =
-            selectedIds.length === 0
-              ? []
-              : yield* cli.listItems(session.executable, session.key, selectedIds, dataDirectory);
+          const items = yield* listSelectedItems(session, available, selectedIds, dataDirectory);
           const now = DateTime.formatIso(yield* DateTime.now);
           yield* SynchronizedRef.updateEffect(state, (current) =>
             runtimeOf(current, input.accountId).session === session
@@ -1546,10 +1585,7 @@ const make = Effect.gen(function* () {
         if (selectedIds.some((id) => !availableIds.has(id))) {
           return yield* failure("collection_not_found");
         }
-        const items =
-          selectedIds.length === 0
-            ? []
-            : yield* cli.listItems(session.executable, session.key, selectedIds, dataDirectory);
+        const items = yield* listSelectedItems(session, available, selectedIds, dataDirectory);
         yield* SynchronizedRef.updateEffect(state, (current) =>
           runtimeOf(current, input.accountId).session === session
             ? applyAccountVault(current, input.accountId, {
@@ -1882,15 +1918,18 @@ const make = Effect.gen(function* () {
     const values = yield* Effect.forEach(selected, (match) => {
       const session = match.runtime.session!;
       const directlyGranted = forkSecretGrantIncludes(match.item.grant, projectId);
-      const allowedCollectionIds = directlyGranted
-        ? match.account.collections.map((collection) => collection.id)
-        : match.account.collections
-            .filter((collection) => forkSecretCollectionGrantIncludes(collection, projectId))
-            .map((collection) => collection.id);
+      const allowedContainers = directlyGranted
+        ? match.account.collections
+        : match.account.collections.filter((collection) =>
+            forkSecretCollectionGrantIncludes(collection, projectId),
+          );
+      const { collectionIds: allowedCollectionIds, folderIds: allowedFolderIds } =
+        partitionContainers(allowedContainers);
       return cli
         .getSecret(session.executable, session.key, {
           itemId: match.item.itemId,
           allowedCollectionIds,
+          allowedFolderIds,
           dataDirectory: cli.dataDirectoryForAccount(match.account.id),
         })
         .pipe(
@@ -2232,8 +2271,14 @@ const make = Effect.gen(function* () {
             name,
             username,
             value: Redacted.make(value),
-            organizationId: target.collection.organizationId,
-            collectionId: target.collection.id,
+            destination:
+              target.collection.kind === "folder"
+                ? { kind: "folder", folderId: target.collection.id }
+                : {
+                    kind: "collection",
+                    organizationId: target.collection.organizationId,
+                    collectionId: target.collection.id,
+                  },
             dataDirectory: cli.dataDirectoryForAccount(target.account.id),
           })
           .pipe(

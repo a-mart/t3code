@@ -116,6 +116,11 @@ export interface BitwardenCollection {
   readonly name: string;
 }
 
+export interface BitwardenFolder {
+  readonly id: string;
+  readonly name: string;
+}
+
 export interface BitwardenItem {
   readonly id: string;
   readonly name: string;
@@ -188,10 +193,18 @@ export class BitwardenCli extends Context.Service<
       session: BitwardenSession,
       dataDirectory: string,
     ) => Effect.Effect<ReadonlyArray<BitwardenCollection>, ForkSecretsError>;
+    readonly listFolders: (
+      cli: BitwardenExecutable,
+      session: BitwardenSession,
+      dataDirectory: string,
+    ) => Effect.Effect<ReadonlyArray<BitwardenFolder>, ForkSecretsError>;
     readonly listItems: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
-      collectionIds: ReadonlyArray<string>,
+      targets: {
+        readonly collectionIds: ReadonlyArray<string>;
+        readonly folderIds: ReadonlyArray<string>;
+      },
       dataDirectory: string,
     ) => Effect.Effect<ReadonlyArray<BitwardenItem>, ForkSecretsError>;
     readonly getSecret: (
@@ -200,10 +213,11 @@ export class BitwardenCli extends Context.Service<
       input: {
         readonly itemId: string;
         readonly allowedCollectionIds: ReadonlyArray<string>;
+        readonly allowedFolderIds: ReadonlyArray<string>;
         readonly dataDirectory: string;
       },
     ) => Effect.Effect<BitwardenSecret, ForkSecretsError>;
-    /** Creates a login or secure note in an organization collection and returns its id. */
+    /** Creates a login or secure note in an organization collection or personal folder and returns its id. */
     readonly createItem: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
@@ -212,8 +226,16 @@ export class BitwardenCli extends Context.Service<
         readonly name: string;
         readonly username: string | null;
         readonly value: Redacted.Redacted<string>;
-        readonly organizationId: string;
-        readonly collectionId: string;
+        readonly destination:
+          | {
+              readonly kind: "collection";
+              readonly organizationId: string;
+              readonly collectionId: string;
+            }
+          | {
+              readonly kind: "folder";
+              readonly folderId: string;
+            };
         readonly dataDirectory: string;
       },
     ) => Effect.Effect<string, ForkSecretsError>;
@@ -249,6 +271,9 @@ const providerId = (value: unknown): Effect.Effect<string, ForkSecretsError> =>
   typeof value === "string" && ID_PATTERN.test(value)
     ? Effect.succeed(value)
     : Effect.fail(failure("bad_response"));
+
+const optionalProviderId = (value: unknown): Effect.Effect<string | null, ForkSecretsError> =>
+  value === null || value === undefined ? Effect.succeed(null) : providerId(value);
 
 const providerIds = (value: unknown): Effect.Effect<ReadonlyArray<string>, ForkSecretsError> =>
   value === null || value === undefined
@@ -531,12 +556,25 @@ const make = Effect.gen(function* () {
   );
 
   const listItems: BitwardenCli["Service"]["listItems"] = Effect.fn("BitwardenCli.listItems")(
-    function* (cli, session, collectionIds, dir) {
-      const wanted = new Set(collectionIds);
+    function* (cli, session, targets, dir) {
+      const wantedCollections = new Set(targets.collectionIds);
+      const wantedFolders = new Set(targets.folderIds);
+      const queries = [
+        ...[...wantedCollections].map((id) => ({
+          flag: "--collectionid" as const,
+          id,
+          source: "collection" as const,
+        })),
+        ...[...wantedFolders].map((id) => ({
+          flag: "--folderid" as const,
+          id,
+          source: "folder" as const,
+        })),
+      ];
       const items = new Map<string, BitwardenItem>();
-      for (const collectionId of wanted) {
+      for (const query of queries) {
         const entries = yield* parseArray(
-          yield* invoke(cli, ["list", "items", "--collectionid", collectionId], {
+          yield* invoke(cli, ["list", "items", query.flag, query.id], {
             dataDirectory: dir,
             onFailure: "locked",
             session,
@@ -549,13 +587,28 @@ const make = Effect.gen(function* () {
           if (kind === undefined) continue;
           const id = yield* providerId(record.id);
           const itemCollections = yield* providerIds(record.collectionIds);
-          if (!itemCollections.some((candidate) => wanted.has(candidate))) continue;
+          const itemFolder = yield* optionalProviderId(record.folderId);
+          const matched =
+            query.source === "collection"
+              ? itemCollections.some((candidate) => wantedCollections.has(candidate))
+              : itemFolder !== null && wantedFolders.has(itemFolder);
+          if (!matched) continue;
+          const containerIds = [
+            ...new Set([
+              ...itemCollections,
+              ...(itemFolder !== null && wantedFolders.has(itemFolder) ? [itemFolder] : []),
+            ]),
+          ].toSorted();
+          const existing = items.get(id);
           items.set(id, {
             id,
             name: optionalText(record.name) ?? "Untitled item",
             kind,
             username: kind === "login" ? optionalText(asRecord(record.login)?.username) : null,
-            collectionIds: itemCollections,
+            collectionIds:
+              existing === undefined
+                ? containerIds
+                : [...new Set([...existing.collectionIds, ...containerIds])].toSorted(),
           });
         }
       }
@@ -576,7 +629,10 @@ const make = Effect.gen(function* () {
         }),
       );
       const collectionIds = yield* providerIds(record.collectionIds);
-      if (!collectionIds.some((id) => input.allowedCollectionIds.includes(id))) {
+      const folderId = yield* optionalProviderId(record.folderId);
+      const matchedCollection = collectionIds.some((id) => input.allowedCollectionIds.includes(id));
+      const matchedFolder = folderId !== null && input.allowedFolderIds.includes(folderId);
+      if (!matchedCollection && !matchedFolder) {
         return yield* failure("item_not_found");
       }
       const kind = itemKind(record.type);
@@ -588,7 +644,10 @@ const make = Effect.gen(function* () {
             ? record.notes
             : asRecord(record.sshKey)?.privateKey;
       if (typeof raw !== "string" || raw.length === 0) return yield* failure("item_empty");
-      return { kind, value: Redacted.make(raw), collectionIds };
+      const liveContainerIds = [
+        ...new Set([...collectionIds, ...(matchedFolder ? [folderId] : [])]),
+      ].toSorted();
+      return { kind, value: Redacted.make(raw), collectionIds: liveContainerIds };
     },
   );
 
@@ -677,6 +736,27 @@ const make = Effect.gen(function* () {
         (left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
       );
     }),
+    listFolders: Effect.fn("BitwardenCli.listFolders")(function* (cli, session, dir) {
+      const entries = yield* parseArray(
+        yield* invoke(cli, ["list", "folders"], {
+          dataDirectory: dir,
+          onFailure: "locked",
+          session,
+        }),
+      );
+      const folders: Array<BitwardenFolder> = [];
+      for (const entry of entries) {
+        const record = asRecord(entry);
+        if (record === undefined) return yield* failure("bad_response");
+        // Bitwarden always includes a synthetic `{ id: null, name: "No Folder" }` entry.
+        if (record.id === null || record.id === undefined) continue;
+        const id = yield* providerId(record.id);
+        folders.push({ id, name: optionalText(record.name) ?? "Untitled folder" });
+      }
+      return folders.toSorted(
+        (left, right) => left.name.localeCompare(right.name) || left.id.localeCompare(right.id),
+      );
+    }),
     listItems,
     getSecret,
     createItem: Effect.fn("BitwardenCli.createItem")(function* (cli, session, input) {
@@ -685,8 +765,16 @@ const make = Effect.gen(function* () {
         type: input.kind === "login" ? 1 : 2,
         name: input.name,
         favorite: false,
-        organizationId: input.organizationId,
-        collectionIds: [input.collectionId],
+        ...(input.destination.kind === "folder"
+          ? {
+              organizationId: null,
+              folderId: input.destination.folderId,
+              collectionIds: null,
+            }
+          : {
+              organizationId: input.destination.organizationId,
+              collectionIds: [input.destination.collectionId],
+            }),
         ...(input.kind === "login"
           ? { notes: null, login: { username: input.username, password: value, uris: [] } }
           : { notes: value, secureNote: { type: 0 } }),

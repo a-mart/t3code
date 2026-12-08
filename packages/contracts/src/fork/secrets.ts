@@ -37,12 +37,17 @@ export const ForkSecretItem = Schema.Struct({
 });
 export type ForkSecretItem = typeof ForkSecretItem.Type;
 
+export const ForkSecretsCollectionKind = Schema.Literals(["collection", "folder"]);
+export type ForkSecretsCollectionKind = typeof ForkSecretsCollectionKind.Type;
+
 export const ForkSecretsCollection = Schema.Struct({
   id: Schema.String,
+  /** `"folder"` for a personal vault folder; omitted or `"collection"` for an organization collection. */
+  kind: Schema.optionalKey(ForkSecretsCollectionKind),
   organizationId: Schema.String,
   organizationName: Schema.NullOr(Schema.String),
   name: Schema.String,
-  /** Projects automatically granted every secret in this collection. */
+  /** Projects automatically granted every secret in this collection or folder. */
   grant: Schema.optionalKey(ForkSecretGrant),
 });
 export type ForkSecretsCollection = typeof ForkSecretsCollection.Type;
@@ -205,6 +210,7 @@ export const ForkSecretSaveDestinationOption = Schema.Struct({
   accountLabel: Schema.String,
   accountEmail: Schema.NullOr(Schema.String),
   collectionId: Schema.String,
+  collectionKind: Schema.optionalKey(ForkSecretsCollectionKind),
   organizationName: Schema.NullOr(Schema.String),
   collectionName: Schema.String,
   associatedWithProject: Schema.Boolean,
@@ -279,11 +285,11 @@ const FORK_SECRETS_FAILURE_MESSAGES = {
   invalid_alias:
     "Use capital letters, digits, and underscores, starting with a letter. Reserved shell names aren't allowed.",
   alias_taken: "Another secret in this account already uses that alias.",
-  item_not_found: "That secret is no longer in the synced collections.",
+  item_not_found: "That secret is no longer in the synced collections or folders.",
   item_empty: "That Bitwarden item has no password, note, or private key to use.",
-  collection_not_found: "That collection isn't available to this Bitwarden account.",
+  collection_not_found: "That collection or folder isn't available to this Bitwarden account.",
   save_failed:
-    "Bitwarden didn't save the item. Check that the account can edit items in that collection.",
+    "Bitwarden didn't save the item. Check that the account can edit items in that collection or folder.",
   save_disabled: "Saving new secrets to Bitwarden is turned off for this project.",
   pending_save_not_found: "This save request is no longer waiting for an answer.",
   value_empty: "Enter a value to save to Bitwarden.",
@@ -403,11 +409,15 @@ export const forkSecretEffectiveGrantIncludes = (
   );
 
 export const forkSecretCollectionLabel = (
-  collection: Pick<ForkSecretsCollection, "name" | "organizationName">,
+  collection: Pick<ForkSecretsCollection, "name" | "organizationName"> & {
+    readonly kind?: ForkSecretsCollectionKind | undefined;
+  },
 ): string =>
-  collection.organizationName === null
-    ? collection.name
-    : `${collection.organizationName} / ${collection.name}`;
+  collection.kind === "folder"
+    ? `My vault / ${collection.name}`
+    : collection.organizationName === null
+      ? collection.name
+      : `${collection.organizationName} / ${collection.name}`;
 
 export const forkSecretAccountDisplayName = (account: {
   readonly label: string | null;

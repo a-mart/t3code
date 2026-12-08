@@ -1066,17 +1066,17 @@ function AccountCollectionsPanel({
   if (account.status !== "ready") {
     return (
       <div className="grid gap-1 rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
-        <p className="text-xs font-medium text-foreground">Synced collections</p>
+        <p className="text-xs font-medium text-foreground">Synced collections & folders</p>
         <p className="text-xs text-muted-foreground">
           {account.selectedCollections.length === 0
-            ? "Unlock this account to choose collections and associate them with projects."
+            ? "Unlock this account to choose collections or personal vault folders and associate them with projects."
             : `${account.selectedCollections
                 .map((collection) => {
                   const g = forkSecretCollectionGrant(collection);
                   const proj = grantSummary(g, titleFor);
                   return `${forkSecretCollectionLabel(collection)} (${proj})`;
                 })
-                .join(", ")}. Unlock to change synced collections.`}
+                .join(", ")}. Unlock to change synced collections & folders.`}
         </p>
       </div>
     );
@@ -1092,10 +1092,10 @@ function AccountCollectionsPanel({
     <div className="grid gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-2.5">
       <div className="flex items-center justify-between gap-2">
         <div>
-          <p className="text-xs font-medium text-foreground">Synced collections</p>
+          <p className="text-xs font-medium text-foreground">Synced collections & folders</p>
           <p className="text-xs text-muted-foreground">
-            Check collections to sync, then associate each synced collection with T3 projects so all
-            secrets in it are granted automatically.
+            Check collections or personal vault folders to sync, then associate each with T3
+            projects so all secrets in it are granted automatically.
           </p>
         </div>
         <Button size="xs" disabled={!changed || pending} onClick={() => void save()}>
@@ -1104,8 +1104,8 @@ function AccountCollectionsPanel({
       </div>
       {account.availableCollections.length === 0 ? (
         <p className="text-xs text-muted-foreground">
-          This account can't see any organization collections. Add it to a collection in Bitwarden,
-          then sync.
+          This account has no organization collections or personal vault folders. Create a folder or
+          join a collection in Bitwarden, then sync.
         </p>
       ) : (
         <div className="grid gap-1.5">
@@ -1461,10 +1461,10 @@ function SecretsSection({
             <EmptyMedia variant="icon">
               <KeyRoundIcon />
             </EmptyMedia>
-            <EmptyTitle>No secrets in these collections</EmptyTitle>
+            <EmptyTitle>No secrets in these collections or folders</EmptyTitle>
             <EmptyDescription>
-              Add logins, secure notes, or SSH keys to the synced collections in Bitwarden, then
-              sync.
+              Add logins, secure notes, or SSH keys to the synced collections or folders in
+              Bitwarden, then sync.
             </EmptyDescription>
           </EmptyHeader>
         </Empty>
@@ -1482,7 +1482,7 @@ function SecretsSection({
               {selectedItems.length > 0
                 ? `${selectedItems.length} selected`
                 : grantedCount === 0
-                  ? "Nothing is granted yet. Associate a collection with a project above, or grant individual secrets below."
+                  ? "Nothing is granted yet. Associate a collection or folder with a project above, or grant individual secrets below."
                   : `${grantedCount} of ${allScoped.length} granted. Agents use a secret by its alias, which is also its environment variable.`}
             </p>
             {selectedItems.length > 0 ? (
@@ -1512,7 +1512,7 @@ function SecretsSection({
             const open = isOpen(group.id);
             const colLabel = group.collection
               ? forkSecretCollectionLabel(group.collection)
-              : "Not in a synced collection";
+              : "Not in a synced collection or folder";
             const label = multiAccount
               ? `${forkSecretAccountDisplayName(group.account)} · ${colLabel}`
               : colLabel;
@@ -1965,8 +1965,8 @@ function AgentsSection({
         {...searchableSetting("fork-secrets-save")}
         description={
           choices.length === 0
-            ? "Sync a collection on an account to let agents save new secrets with save_secret."
-            : "Every save_secret opens an approval card to confirm or change the target. Sets the fallback when a project has no collection or override."
+            ? "Sync a collection or folder on an account to let agents save new secrets with save_secret."
+            : "Every save_secret opens an approval card to confirm or change the target. Sets the fallback when a project has no collection, folder, or override."
         }
         status={error ? <span className="text-destructive">{error}</span> : null}
         control={

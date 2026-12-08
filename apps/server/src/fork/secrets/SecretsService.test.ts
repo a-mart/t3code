@@ -166,8 +166,8 @@ const layerPausableCli = Layer.effectContext(
           pausable("configServer", real.configServer(cli, serverUrl, dir)),
         listCollections: (cli, session, dir) =>
           pausable("listCollections", real.listCollections(cli, session, dir)),
-        listItems: (cli, session, collectionIds, dir) =>
-          pausable("listItems", real.listItems(cli, session, collectionIds, dir)),
+        listItems: (cli, session, targets, dir) =>
+          pausable("listItems", real.listItems(cli, session, targets, dir)),
       }),
     ).pipe(
       Context.add(
@@ -2574,5 +2574,114 @@ describe("multi-account Bitwarden, collection grants, and save approval", () => 
       Effect.provide(layerReal),
       Effect.provideService(HostProcess.Environment, hostEnvironment),
     ),
+  );
+
+  it.live(
+    "discovers, syncs, resolves, enforces live membership, and saves items in personal vault folders",
+    () =>
+      Effect.gen(function* () {
+        const folderId = "6b7c8d9e-0f1a-4b2c-8d3e-4f5a6b7c8d9e";
+        const otherFolderId = "7c8d9e0f-1a2b-4c3d-9e4f-5a6b7c8d9e0f";
+        const personalItemId = "8d9e0f1a-2b3c-4d4e-af5a-6b7c8d9e0f1a";
+        const personalSecret = "pEr50n4l-T0k3n!9zQ2";
+        const base = defaultVault();
+        const vault = {
+          ...base,
+          folders: [
+            { id: folderId, name: "Ortho-Agent-Access" },
+            { id: otherFolderId, name: "Other Personal" },
+          ],
+          items: [
+            ...base.items,
+            {
+              id: personalItemId,
+              type: 1 as const,
+              name: "test1",
+              login: { username: "testuser", password: personalSecret },
+              collectionIds: [],
+              folderId,
+            },
+          ],
+        };
+        const { secrets, accountId, account, dataDirectory } = yield* signIn(vault);
+
+        // Lists personal folders alongside org collections and excludes Bitwarden's synthetic "No Folder".
+        expect(
+          account.availableCollections.map((c) => ({
+            id: c.id,
+            kind: c.kind,
+            name: c.name,
+            org: c.organizationName,
+          })),
+        ).toEqual([
+          { id: folderId, kind: "folder", name: "Ortho-Agent-Access", org: null },
+          { id: otherFolderId, kind: "folder", name: "Other Personal", org: null },
+          { id: BILLING_COLLECTION_ID, kind: "collection", name: "Billing", org: "Acme" },
+          { id: INFRA_COLLECTION_ID, kind: "collection", name: "Infra", org: "Acme" },
+        ]);
+
+        // Syncing the personal folder imports its items and inherits project grants.
+        const synced = yield* secrets.setCollections({ accountId, collectionIds: [folderId] });
+        expect(synced.accounts[0]?.items.map((item) => item.alias)).toEqual(["TEST1"]);
+        yield* secrets.updateCollection({
+          accountId,
+          collectionId: folderId,
+          grant: [projectA],
+        });
+
+        const listed = yield* secrets.listForProject(projectA);
+        expect(listed.secrets).toEqual([
+          { alias: "TEST1", kind: "login", name: "test1", username: "testuser" },
+        ]);
+
+        const runResult = yield* runAs(secrets, {
+          projectId: projectA,
+          aliases: ["TEST1"],
+          command: `test "$TEST1" = '${personalSecret}' && printf '%s' "$TEST1"`,
+        });
+        expect(runResult.exitCode).toBe(0);
+        expect(runResult.stdout).toBe("[redacted:TEST1]");
+
+        // Saving a new secret to the personal folder writes a personal item with folderId.
+        const saved = yield* secrets.saveSecret({
+          projectId: projectA,
+          sessionId: "thread-folder-save",
+          cwd: "/tmp",
+          alias: "NEW_PERSONAL_KEY",
+          name: "New personal key",
+          kind: "login",
+          username: "bot",
+          destination: { accountId, collectionId: folderId },
+          source: { _tag: "Value", value: "s3cr3t-Valu3-Personal!" },
+          authorize: Effect.void,
+          stillLive: Effect.succeed(true),
+        });
+        expect(saved.saved).toBe(true);
+        expect(saved.collection).toBe("My vault / Ortho-Agent-Access");
+        const diskVault = yield* readFakeVault(dataDirectory);
+        const created = diskVault.items.find((item) => item.name === "New personal key");
+        expect(created?.folderId).toBe(folderId);
+        expect(created?.collectionIds).toEqual([]);
+
+        // Moving test1 out of the synced folder immediately blocks execution before re-sync.
+        yield* writeFakeVault(dataDirectory, {
+          ...diskVault,
+          items: diskVault.items.map((item) =>
+            item.id === personalItemId ? { ...item, folderId: null } : item,
+          ),
+        });
+        const movedError = yield* runAs(secrets, {
+          projectId: projectA,
+          aliases: ["TEST1"],
+          command: "true",
+        }).pipe(Effect.flip);
+        expect(movedError).toMatchObject({
+          _tag: "SecureCommandError",
+          reason: "item_unavailable",
+        });
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
   );
 });

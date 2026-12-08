@@ -216,6 +216,36 @@ describe("multi-account grouping, inheritance, collisions, and auto save destina
     ]);
   });
 
+  it("formats personal vault folders as My vault / <name> in labels and save destinations", () => {
+    const folder = {
+      id: "folder-1",
+      kind: "folder" as const,
+      organizationId: "",
+      organizationName: null,
+      name: "Ortho-Agent-Access",
+      grant: [projectA] as ReadonlyArray<ProjectId>,
+    };
+    const acc = account("acc-1", "HumanSide", [folder], [item("t1", "TEST1", ["folder-1"])]);
+    const state: ForkSecretsState = {
+      cliStatus: "ready",
+      cli: {
+        path: "/bin/bw",
+        version: "2026.10.0",
+        configuredPath: null,
+        managed: true,
+        installVersion: null,
+      },
+      accounts: [acc],
+      defaultSaveDestination: null,
+      projectSaveDestinations: {},
+      secureCommandsSupported: true,
+      sandbox: { enabled: false, path: null, version: null, managed: false, installVersion: null },
+    };
+    expect(resolveAutoSaveDestination(state, projectA)?.fullLabel).toBe(
+      "My vault / Ortho-Agent-Access",
+    );
+  });
+
   it("combines direct grants and collection grants and detects cross-account alias collisions per project", () => {
     const colA = {
       id: "col-a",

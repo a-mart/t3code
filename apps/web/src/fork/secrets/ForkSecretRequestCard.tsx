@@ -101,6 +101,7 @@ function destinationLabel(option: ForkSecretSaveDestinationOption, multiAccount:
   const collection = forkSecretCollectionLabel({
     name: option.collectionName,
     organizationName: option.organizationName,
+    kind: option.collectionKind,
   });
   return multiAccount ? `${option.accountLabel} · ${collection}` : collection;
 }
@@ -374,7 +375,7 @@ function PendingForkSaveSecretForm(props: {
           <div className="flex flex-col gap-1.5">
             <div className="flex items-center justify-between gap-2">
               <label htmlFor={destId} className="text-xs font-medium text-muted-foreground">
-                Save to Bitwarden account & collection
+                Save to Bitwarden account & collection or folder
               </label>
               <Button
                 type="button"
@@ -399,13 +400,13 @@ function PendingForkSaveSecretForm(props: {
                 <SelectValue>
                   {selectedOption
                     ? destinationLabel(selectedOption, multiAccount)
-                    : "Choose an account and collection…"}
+                    : "Choose an account and collection or folder…"}
                 </SelectValue>
               </SelectTrigger>
               <SelectPopup>
                 {projectOptions.length > 0 ? (
                   <SelectGroup>
-                    <SelectGroupLabel>This project's collections</SelectGroupLabel>
+                    <SelectGroupLabel>This project's collections & folders</SelectGroupLabel>
                     {projectOptions.map((option) => {
                       const val = encodeSaveDestination(option);
                       return (
@@ -419,7 +420,7 @@ function PendingForkSaveSecretForm(props: {
                 {otherOptions.length > 0 ? (
                   <SelectGroup>
                     {projectOptions.length > 0 ? (
-                      <SelectGroupLabel>Other unlocked collections</SelectGroupLabel>
+                      <SelectGroupLabel>Other unlocked collections & folders</SelectGroupLabel>
                     ) : null}
                     {otherOptions.map((option) => {
                       const val = encodeSaveDestination(option);
@@ -520,7 +521,8 @@ function PendingForkSaveSecretForm(props: {
             </div>
           ) : (
             <p className="text-xs text-muted-foreground">
-              Approve to save the secret you already entered into the selected Bitwarden collection.
+              Approve to save the secret you already entered into the selected Bitwarden collection
+              or folder.
             </p>
           )}
         </>

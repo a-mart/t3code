@@ -98,9 +98,18 @@ switch (args[0]) {
     requireUnlocked();
     if (args[1] === "organizations") out(vault.organizations);
     if (args[1] === "collections") out(vault.collections);
+    if (args[1] === "folders") out([...(vault.folders || []), { object: "folder", id: null, name: "No Folder" }]);
     if (args[1] === "items") {
-      const id = args[args.indexOf("--collectionid") + 1];
-      out(vault.items.filter((item) => (item.collectionIds || []).includes(id)));
+      const colIdx = args.indexOf("--collectionid");
+      if (colIdx !== -1) {
+        const id = args[colIdx + 1];
+        out(vault.items.filter((item) => (item.collectionIds || []).includes(id)));
+      }
+      const folderIdx = args.indexOf("--folderid");
+      if (folderIdx !== -1) {
+        const id = args[folderIdx + 1];
+        out(vault.items.filter((item) => item.folderId === id));
+      }
     }
     fail("Unknown list.");
     break;
@@ -115,14 +124,26 @@ switch (args[0]) {
     requireUnlocked();
     if (args[1] !== "item" || args.length > 2) fail("Unknown create.");
     const input = JSON.parse(Buffer.from(fs.readFileSync(0, "utf8").trim(), "base64").toString("utf8"));
-    const collection = vault.collections.find((candidate) =>
-      candidate.organizationId === input.organizationId && (input.collectionIds || []).includes(candidate.id));
-    if (!collection || collection.readOnly) fail("You do not have permission to edit this.");
-    const item = { id: crypto.randomUUID(), type: input.type, name: input.name,
-      collectionIds: input.collectionIds, login: input.login, notes: input.notes };
-    vault.items.push(item);
-    write("fake-vault.json", vault);
-    out({ object: "item", ...item });
+    if (input.organizationId) {
+      const collection = vault.collections.find((candidate) =>
+        candidate.organizationId === input.organizationId && (input.collectionIds || []).includes(candidate.id));
+      if (!collection || collection.readOnly) fail("You do not have permission to edit this.");
+      const item = { id: crypto.randomUUID(), type: input.type, name: input.name,
+        organizationId: input.organizationId, collectionIds: input.collectionIds, folderId: null, login: input.login, notes: input.notes };
+      vault.items.push(item);
+      write("fake-vault.json", vault);
+      out({ object: "item", ...item });
+    } else if (input.folderId) {
+      const folder = (vault.folders || []).find((candidate) => candidate.id === input.folderId);
+      if (!folder) fail("Not found.");
+      const item = { id: crypto.randomUUID(), type: input.type, name: input.name,
+        organizationId: null, collectionIds: [], folderId: input.folderId, login: input.login, notes: input.notes };
+      vault.items.push(item);
+      write("fake-vault.json", vault);
+      out({ object: "item", ...item });
+    } else {
+      fail("You do not have permission to edit this.");
+    }
     break;
   }
   default:
@@ -138,6 +159,7 @@ export interface FakeVaultItem {
   readonly notes?: string | null;
   readonly sshKey?: { readonly privateKey?: string | null };
   readonly collectionIds: ReadonlyArray<string>;
+  readonly folderId?: string | null;
 }
 
 export interface FakeVault {
@@ -151,6 +173,7 @@ export interface FakeVault {
     /** The account can read but not add items. */
     readonly readOnly?: boolean;
   }>;
+  readonly folders?: ReadonlyArray<{ readonly id: string; readonly name: string }>;
   readonly items: ReadonlyArray<FakeVaultItem>;
 }
 

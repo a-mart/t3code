@@ -142,8 +142,8 @@ function CheckoutBitwardenSecrets({
   if (syncedCollections.length === 0) {
     return (
       <SettingsRow
-        title={`Bitwarden collections${hostSuffix}`}
-        description="Connect a Bitwarden account and sync collections in Settings → Secrets to associate them with this project."
+        title={`Bitwarden collections & folders${hostSuffix}`}
+        description="Connect a Bitwarden account and sync collections or personal vault folders in Settings → Secrets to associate them with this project."
         control={
           <Button size="xs" variant="outline" render={<Link to="/settings/bitwarden" />}>
             Open Secrets
@@ -175,8 +175,8 @@ function CheckoutBitwardenSecrets({
   return (
     <>
       <SettingsRow
-        title={`Associated collections${hostSuffix}`}
-        description="Every secret in checked collections is automatically granted to agents in this project."
+        title={`Associated collections & folders${hostSuffix}`}
+        description="Every secret in checked collections and folders is automatically granted to agents in this project."
         status={error ? <span className="text-destructive">{error}</span> : null}
         control={
           <Button size="xs" variant="ghost-muted" render={<Link to="/settings/bitwarden" />}>
@@ -239,7 +239,7 @@ function CheckoutBitwardenSecrets({
       </SettingsRow>
       <SettingsRow
         title={`Default save destination${hostSuffix}`}
-        description="Preselected account and collection when an agent asks to save a new secret to Bitwarden."
+        description="Preselected account and collection or folder when an agent asks to save a new secret to Bitwarden."
         control={
           <Select
             value={currentSaveValue}
