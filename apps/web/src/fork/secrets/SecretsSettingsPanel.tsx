@@ -40,7 +40,7 @@ import {
   TriangleAlertIcon,
   UsersIcon,
 } from "lucide-react";
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactElement, type ReactNode } from "react";
 
 import { cn } from "../../lib/utils";
 
@@ -84,6 +84,12 @@ import {
 } from "../../components/ui/select";
 import { Spinner } from "../../components/ui/spinner";
 import { Switch } from "../../components/ui/switch";
+import {
+  Tooltip,
+  TooltipPopup,
+  TooltipProvider,
+  TooltipTrigger,
+} from "../../components/ui/tooltip";
 import { requestConfirmDialog } from "../../confirmDialog";
 import { useCopyToClipboard } from "../../hooks/useCopyToClipboard";
 import { useNowMinute } from "../../hooks/useNowMinute";
@@ -121,6 +127,30 @@ type Outcome = { readonly ok: true } | { readonly ok: false; readonly message: s
 interface ProjectOption {
   readonly id: ProjectId;
   readonly title: string;
+  readonly workspaceRoot: string;
+}
+
+function InstantPathTooltip({
+  path,
+  side = "left",
+  render,
+  children,
+}: {
+  readonly path: string;
+  readonly side?: "top" | "bottom" | "left" | "right";
+  readonly render: ReactElement;
+  readonly children: ReactNode;
+}) {
+  return (
+    <Tooltip disabled={!path}>
+      <TooltipTrigger delay={0} closeDelay={0} render={render}>
+        {children}
+      </TooltipTrigger>
+      <TooltipPopup side={side} variant="path" instantPosition>
+        {path}
+      </TooltipPopup>
+    </Tooltip>
+  );
 }
 
 function failureMessage(result: AtomCommandResult<unknown, unknown>): string | null {
@@ -148,6 +178,7 @@ export function SecretsSettingsPanel({ environmentId }: { readonly environmentId
   const projectOptions: ReadonlyArray<ProjectOption> = projects.map((project) => ({
     id: project.id,
     title: project.title,
+    workspaceRoot: project.workspaceRoot ?? "",
   }));
   const commands = {
     configure: useAtomCommand(forkSecrets.configure, {
@@ -408,6 +439,31 @@ function CopyableCommand({ command }: { readonly command: string }) {
         {isCopied ? <CheckIcon /> : <CopyIcon />}
       </Button>
     </div>
+  );
+}
+
+function DisclosureToggle({
+  open,
+  onToggle,
+  children,
+}: {
+  readonly open: boolean;
+  readonly onToggle: () => void;
+  readonly children: ReactNode;
+}) {
+  return (
+    <button
+      type="button"
+      aria-expanded={open}
+      className="flex min-w-0 cursor-pointer items-center gap-1.5 rounded-sm text-left text-xs font-medium text-foreground outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-inset"
+      onClick={onToggle}
+    >
+      <ChevronRightIcon
+        aria-hidden
+        className={cn("size-3.5 shrink-0 text-muted-foreground", open && "rotate-90")}
+      />
+      {children}
+    </button>
   );
 }
 
@@ -819,14 +875,13 @@ function AccountBlock({
           ) : null}
 
           {connected ? (
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-border/50 bg-muted/20 px-3 py-2">
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-foreground">Stay unlocked across restarts</p>
-                <p className="text-xs text-muted-foreground">
-                  Saves this account's session key in T3's data folder so scheduled tasks keep
-                  working after restarts.
+            <div className="flex items-center justify-between gap-3 px-3">
+              <div className="min-w-0 text-xs">
+                <p className="text-muted-foreground">
+                  <span className="font-medium text-foreground">Stay unlocked across restarts</span>
+                  {" · "}keeps the session key in T3's data folder so scheduled tasks keep working
                 </p>
-                {keepError ? <p className="text-xs text-destructive">{keepError}</p> : null}
+                {keepError ? <p className="text-destructive">{keepError}</p> : null}
               </div>
               <Switch
                 checked={account.keepUnlocked}
@@ -1054,6 +1109,9 @@ function AccountCollectionsPanel({
     account.selectedCollections.map((collection) => [collection.id, collection]),
   );
   const [draft, setDraft] = useState<ReadonlyArray<string> | null>(null);
+  // null follows the default: open until something is synced.
+  const [pickerOpen, setPickerOpen] = useState<boolean | null>(null);
+  const [pickerFilter, setPickerFilter] = useState("");
   const [error, setError] = useState<string | null>(null);
   const selected = new Set(draft ?? savedIds);
   const changed =
@@ -1087,20 +1145,57 @@ function AccountCollectionsPanel({
     if (outcome.ok) setDraft(null);
     setError(outcome.ok ? null : outcome.message);
   };
+  const toggle = (collectionId: string, checked: boolean) => {
+    const next = new Set(selected);
+    if (checked) next.add(collectionId);
+    else next.delete(collectionId);
+    setDraft([...next]);
+  };
+  const reportOutcome = (outcome: Outcome) => setError(outcome.ok ? null : outcome.message);
+
+  // Synced rows and unsaved picks stay in view; everything else waits in the picker.
+  const isPinned = (collectionId: string) =>
+    savedById.has(collectionId) || selected.has(collectionId);
+  const pinned = account.availableCollections.filter((collection) => isPinned(collection.id));
+  const others = account.availableCollections.filter((collection) => !isPinned(collection.id));
+  const open = pickerOpen ?? savedIds.length === 0;
+  const needle = pickerFilter.trim().toLowerCase();
+  const shownOthers =
+    needle === ""
+      ? others
+      : others.filter((collection) =>
+          forkSecretCollectionLabel(collection).toLowerCase().includes(needle),
+        );
 
   return (
     <div className="grid gap-2 rounded-lg border border-border/50 bg-muted/20 px-3 py-2.5">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <p className="text-xs font-medium text-foreground">Synced collections & folders</p>
-          <p className="text-xs text-muted-foreground">
-            Check collections or personal vault folders to sync, then associate each with T3
-            projects so all secrets in it are granted automatically.
-          </p>
-        </div>
-        <Button size="xs" disabled={!changed || pending} onClick={() => void save()}>
-          {pending ? <Spinner /> : null} Save and sync
-        </Button>
+      <div className="flex min-h-6 flex-wrap items-center justify-between gap-2">
+        <p className="text-xs font-medium text-foreground">
+          Synced collections & folders
+          {account.availableCollections.length > 0 ? (
+            <span className="ms-1.5 font-normal text-muted-foreground">
+              {savedIds.length} of {account.availableCollections.length}
+            </span>
+          ) : null}
+        </p>
+        {changed ? (
+          <div className="flex items-center gap-1.5">
+            <Button
+              size="xs"
+              variant="ghost"
+              disabled={pending}
+              onClick={() => {
+                setDraft(null);
+                setError(null);
+              }}
+            >
+              Discard
+            </Button>
+            <Button size="xs" disabled={pending} onClick={() => void save()}>
+              {pending ? <Spinner /> : null} Save and sync
+            </Button>
+          </div>
+        ) : null}
       </div>
       {account.availableCollections.length === 0 ? (
         <p className="text-xs text-muted-foreground">
@@ -1108,59 +1203,129 @@ function AccountCollectionsPanel({
           join a collection in Bitwarden, then sync.
         </p>
       ) : (
-        <div className="grid gap-1.5">
-          {account.availableCollections.map((collection) => {
-            const checkboxId = `secrets-col-${account.id}-${collection.id}`;
-            const synced = savedById.get(collection.id);
-            const collectionGrant = synced ? forkSecretCollectionGrant(synced) : [];
-            const grantBusy = busy === `collection-grant:${account.id}:${collection.id}`;
-            return (
-              <div
-                key={collection.id}
-                className="flex flex-wrap items-center justify-between gap-2 py-0.5"
-              >
-                <div className="flex min-w-0 items-center gap-2">
-                  <Checkbox
-                    id={checkboxId}
-                    checked={selected.has(collection.id)}
+        <>
+          {savedIds.length === 0 ? (
+            <p className="text-xs text-muted-foreground">
+              Check the collections or personal vault folders agents may use, then save. Each synced
+              one can be granted to T3 projects.
+            </p>
+          ) : null}
+          {pinned.length > 0 ? (
+            <div className="grid gap-1.5">
+              {pinned.map((collection) => {
+                const label = forkSecretCollectionLabel(collection);
+                const synced = savedById.get(collection.id);
+                const checked = selected.has(collection.id);
+                return (
+                  <CollectionCheckboxRow
+                    key={collection.id}
+                    id={`secrets-col-${account.id}-${collection.id}`}
+                    label={label}
+                    checked={checked}
                     disabled={pending}
-                    onCheckedChange={(checked) => {
-                      const next = new Set(selected);
-                      if (checked) next.add(collection.id);
-                      else next.delete(collection.id);
-                      setDraft([...next]);
-                    }}
-                  />
-                  <Label htmlFor={checkboxId}>{forkSecretCollectionLabel(collection)}</Label>
-                </div>
-                {synced ? (
-                  <ProjectGrantMenu
-                    label={`Projects for ${forkSecretCollectionLabel(collection)}`}
-                    grant={collectionGrant}
-                    projects={projects}
-                    pending={grantBusy}
-                    onChange={(nextGrant) =>
-                      void onUpdateCollection(collection.id, { grant: nextGrant }).then((outcome) =>
-                        setError(outcome.ok ? null : outcome.message),
-                      )
-                    }
-                    onToggleProject={(projectId, granted, allProjectIds) =>
-                      void onUpdateCollection(collection.id, {
-                        projectToggle: { projectId, granted, allProjectIds },
-                      }).then((outcome) => setError(outcome.ok ? null : outcome.message))
-                    }
-                  />
-                ) : selected.has(collection.id) ? (
-                  <span className="text-2xs text-muted-foreground">
-                    Save & sync to assign projects
-                  </span>
-                ) : null}
-              </div>
-            );
-          })}
-        </div>
+                    onCheckedChange={(on) => toggle(collection.id, on)}
+                  >
+                    {synced && checked ? (
+                      <ProjectGrantMenu
+                        label={`Projects for ${label}`}
+                        grant={forkSecretCollectionGrant(synced)}
+                        projects={projects}
+                        pending={busy === `collection-grant:${account.id}:${collection.id}`}
+                        onChange={(nextGrant) =>
+                          void onUpdateCollection(collection.id, { grant: nextGrant }).then(
+                            reportOutcome,
+                          )
+                        }
+                        onToggleProject={(projectId, granted, allProjectIds) =>
+                          void onUpdateCollection(collection.id, {
+                            projectToggle: { projectId, granted, allProjectIds },
+                          }).then(reportOutcome)
+                        }
+                      />
+                    ) : (
+                      <span className="text-2xs text-muted-foreground">
+                        {synced ? "Save & sync to stop syncing" : "Save & sync to assign projects"}
+                      </span>
+                    )}
+                  </CollectionCheckboxRow>
+                );
+              })}
+            </div>
+          ) : null}
+          {others.length > 0 ? (
+            <div className="grid gap-2">
+              <DisclosureToggle open={open} onToggle={() => setPickerOpen(!open)}>
+                {savedIds.length === 0
+                  ? "Choose collections or folders"
+                  : "Add collections or folders"}
+                <span className="font-normal text-muted-foreground">{others.length} available</span>
+              </DisclosureToggle>
+              {open ? (
+                <>
+                  {others.length > ITEM_FILTER_THRESHOLD ? (
+                    <Input
+                      size="sm"
+                      aria-label={`Filter collections and folders for ${forkSecretAccountDisplayName(account)}`}
+                      placeholder="Filter collections and folders"
+                      value={pickerFilter}
+                      onChange={(event) => setPickerFilter(event.target.value)}
+                    />
+                  ) : null}
+                  <div className="grid max-h-60 gap-1.5 overflow-y-auto px-0.5">
+                    {shownOthers.map((collection) => (
+                      <CollectionCheckboxRow
+                        key={collection.id}
+                        id={`secrets-col-${account.id}-${collection.id}`}
+                        label={forkSecretCollectionLabel(collection)}
+                        checked={false}
+                        disabled={pending}
+                        onCheckedChange={(on) => toggle(collection.id, on)}
+                      />
+                    ))}
+                    {shownOthers.length === 0 ? (
+                      <p className="text-xs text-muted-foreground">
+                        Nothing matches “{pickerFilter}”.
+                      </p>
+                    ) : null}
+                  </div>
+                </>
+              ) : null}
+            </div>
+          ) : null}
+        </>
       )}
       <FormError message={error} />
+    </div>
+  );
+}
+
+function CollectionCheckboxRow({
+  id,
+  label,
+  checked,
+  disabled,
+  onCheckedChange,
+  children,
+}: {
+  readonly id: string;
+  readonly label: string;
+  readonly checked: boolean;
+  readonly disabled: boolean;
+  readonly onCheckedChange: (checked: boolean) => void;
+  readonly children?: ReactNode;
+}) {
+  return (
+    <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
+      <div className="flex min-w-0 items-center gap-2">
+        <Checkbox
+          id={id}
+          checked={checked}
+          disabled={disabled}
+          onCheckedChange={(on) => onCheckedChange(on === true)}
+        />
+        <Label htmlFor={id}>{label}</Label>
+      </div>
+      {children}
     </div>
   );
 }
@@ -1635,20 +1800,27 @@ function BulkGrantMenu({
           {projects.length === 0 ? (
             <MenuItem disabled>No projects on this environment</MenuItem>
           ) : (
-            projects.map((project) => (
-              <MenuCheckboxItem
-                key={project.id}
-                checked={chosen.includes(project.id)}
-                closeOnClick={false}
-                onCheckedChange={(on) =>
-                  setChosen((current) =>
-                    on ? [...current, project.id] : current.filter((id) => id !== project.id),
-                  )
-                }
-              >
-                {project.title}
-              </MenuCheckboxItem>
-            ))
+            <TooltipProvider delay={0} closeDelay={0}>
+              {projects.map((project) => (
+                <InstantPathTooltip
+                  key={project.id}
+                  path={project.workspaceRoot}
+                  render={
+                    <MenuCheckboxItem
+                      checked={chosen.includes(project.id)}
+                      closeOnClick={false}
+                      onCheckedChange={(on) =>
+                        setChosen((current) =>
+                          on ? [...current, project.id] : current.filter((id) => id !== project.id),
+                        )
+                      }
+                    />
+                  }
+                >
+                  {project.title}
+                </InstantPathTooltip>
+              ))}
+            </TooltipProvider>
           )}
         </MenuGroup>
         <MenuSeparator />
@@ -1858,32 +2030,39 @@ function ProjectGrantMenu({
           {projects.length === 0 ? (
             <MenuItem disabled>No projects on this environment</MenuItem>
           ) : (
-            projects.map((project) => {
-              const viaCollection = isInheritedFor(project.id);
-              const directChecked = grant === "all" || grant.includes(project.id);
-              const itemLabel = viaCollection
-                ? directChecked
-                  ? `${project.title} (direct + via collection)`
-                  : `${project.title} (via collection)`
-                : project.title;
-              return (
-                <MenuCheckboxItem
-                  key={project.id}
-                  checked={directChecked || viaCollection}
-                  disabled={viaCollection && !directChecked}
-                  closeOnClick={false}
-                  onCheckedChange={() => {
-                    if (onToggleProject !== undefined) {
-                      onToggleProject(project.id, !directChecked, allProjectIds);
-                    } else {
-                      onChange(toggleProjectGrant(grant, project.id, allProjectIds));
+            <TooltipProvider delay={0} closeDelay={0}>
+              {projects.map((project) => {
+                const viaCollection = isInheritedFor(project.id);
+                const directChecked = grant === "all" || grant.includes(project.id);
+                const itemLabel = viaCollection
+                  ? directChecked
+                    ? `${project.title} (direct + via collection)`
+                    : `${project.title} (via collection)`
+                  : project.title;
+                return (
+                  <InstantPathTooltip
+                    key={project.id}
+                    path={project.workspaceRoot}
+                    render={
+                      <MenuCheckboxItem
+                        checked={directChecked || viaCollection}
+                        disabled={viaCollection && !directChecked}
+                        closeOnClick={false}
+                        onCheckedChange={() => {
+                          if (onToggleProject !== undefined) {
+                            onToggleProject(project.id, !directChecked, allProjectIds);
+                          } else {
+                            onChange(toggleProjectGrant(grant, project.id, allProjectIds));
+                          }
+                        }}
+                      />
                     }
-                  }}
-                >
-                  {itemLabel}
-                </MenuCheckboxItem>
-              );
-            })
+                  >
+                    {itemLabel}
+                  </InstantPathTooltip>
+                );
+              })}
+            </TooltipProvider>
           )}
         </MenuGroup>
         {removedCount > 0 && grant !== "all" ? (
@@ -1924,6 +2103,7 @@ function AgentsSection({
 }) {
   const searchableSetting = useSearchableSetting();
   const [error, setError] = useState<string | null>(null);
+  const [usageOpen, setUsageOpen] = useState(false);
   const choices = saveDestinationChoices(state.accounts);
   const defaultValue = state.defaultSaveDestination
     ? encodeSaveDestination(state.defaultSaveDestination)
@@ -1934,17 +2114,33 @@ function AgentsSection({
     <SettingsSection title="How agents use secrets">
       <SettingsRow
         title="secure_bash and list_secrets"
-        description="Agents in a granted project see aliases, never values. secure_bash puts each value in an environment variable named after its alias and filters it from output. Needs full-access mode."
+        description="Agents in a granted project see aliases, never values. Needs full-access mode."
+        control={
+          <Button
+            size="xs"
+            variant="ghost-muted"
+            aria-expanded={usageOpen}
+            onClick={() => setUsageOpen((open) => !open)}
+          >
+            {usageOpen ? "Hide example" : "Show example"}
+          </Button>
+        }
       >
-        <div className="grid gap-2 pb-3">
-          <CopyableCommand
-            command={'PGPASSWORD="$PROD_DB" psql -h db.internal -U app -c "select 1"'}
-          />
-          <p className="text-xs text-muted-foreground">
-            Locking an account or removing a collection or secret grant stops commands using it.
-            Every call shows up in the thread, with values replaced by [redacted:ALIAS].
-          </p>
-        </div>
+        {usageOpen ? (
+          <div className="grid gap-2 pb-3">
+            <p className="text-xs text-muted-foreground">
+              secure_bash puts each value in an environment variable named after its alias and
+              filters it from output.
+            </p>
+            <CopyableCommand
+              command={'PGPASSWORD="$PROD_DB" psql -h db.internal -U app -c "select 1"'}
+            />
+            <p className="text-xs text-muted-foreground">
+              Locking an account or removing a collection or secret grant stops commands using it.
+              Every call shows up in the thread, with values replaced by [redacted:ALIAS].
+            </p>
+          </div>
+        ) : null}
       </SettingsRow>
       {state.sandbox.docker ? (
         <DockerRow
@@ -1996,78 +2192,159 @@ function AgentsSection({
         }
       >
         {choices.length > 0 && projects.length > 0 ? (
-          <div className="grid gap-1.5 pt-1 pb-3">
-            <p className="text-xs font-medium text-muted-foreground">
-              Default save target by project
-            </p>
-            {projects.map((project) => {
-              const hasOverride = Object.hasOwn(state.projectSaveDestinations, project.id);
-              const override = hasOverride ? state.projectSaveDestinations[project.id] : undefined;
-              const autoChoice = resolveAutoSaveDestination(state, project.id);
-              const currentValue =
-                override === undefined
-                  ? SAVE_AUTO
-                  : override === null
-                    ? SAVE_OFF
-                    : encodeSaveDestination(override);
-              const currentLabel =
-                override === undefined
-                  ? autoChoice
-                    ? `Auto (${autoChoice.fullLabel})`
-                    : "Auto (choose in card)"
-                  : override === null
-                    ? "Don't save"
-                    : (choices.find((c) => c.value === currentValue)?.fullLabel ??
-                      "Auto (choose in card)");
-              return (
-                <div
-                  key={project.id}
-                  className="flex items-center justify-between gap-2 py-0.5 text-xs"
-                >
-                  <span className="truncate text-foreground">{project.title}</span>
-                  <Select
-                    value={currentValue}
-                    disabled={busy !== null}
-                    onValueChange={(value) => {
-                      if (value === null) return;
-                      const next =
-                        value === SAVE_AUTO
-                          ? "auto"
-                          : value === SAVE_OFF
-                            ? null
-                            : decodeSaveDestination(value);
-                      if (next === null && value !== SAVE_OFF) return;
-                      void onSetProjectSaveDestination(project.id, next).then((outcome) =>
-                        setError(outcome.ok ? null : outcome.message),
-                      );
-                    }}
-                  >
-                    <SelectTrigger
-                      size="sm"
-                      aria-label={`Save destination for ${project.title}`}
-                      className="max-w-xs"
-                    >
-                      <SelectValue>{currentLabel}</SelectValue>
-                    </SelectTrigger>
-                    <SelectPopup>
-                      <SelectItem value={SAVE_AUTO}>
-                        {autoChoice ? `Auto (${autoChoice.fullLabel})` : "Auto (choose in card)"}
-                      </SelectItem>
-                      <SelectItem value={SAVE_OFF}>Don't save</SelectItem>
-                      {choices.map((choice) => (
-                        <SelectItem key={choice.value} value={choice.value}>
-                          {choice.fullLabel}
-                        </SelectItem>
-                      ))}
-                    </SelectPopup>
-                  </Select>
-                </div>
-              );
-            })}
-          </div>
+          <ProjectSaveTargets
+            state={state}
+            projects={projects}
+            choices={choices}
+            disabled={busy !== null}
+            onChange={(projectId, destination) =>
+              void onSetProjectSaveDestination(projectId, destination).then((outcome) =>
+                setError(outcome.ok ? null : outcome.message),
+              )
+            }
+          />
         ) : null}
       </SettingsRow>
     </SettingsSection>
+  );
+}
+
+function ProjectSaveTargets({
+  state,
+  projects,
+  choices,
+  disabled,
+  onChange,
+}: {
+  readonly state: ForkSecretsState;
+  readonly projects: ReadonlyArray<ProjectOption>;
+  readonly choices: ReturnType<typeof saveDestinationChoices>;
+  readonly disabled: boolean;
+  readonly onChange: (
+    projectId: ProjectId,
+    destination: ForkSecretsSaveDestination | null | "auto",
+  ) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [filter, setFilter] = useState("");
+  const hasOverride = (project: ProjectOption) =>
+    Object.hasOwn(state.projectSaveDestinations, project.id);
+  const custom = projects.filter(hasOverride);
+  const auto = projects.filter((project) => !hasOverride(project));
+  const needle = filter.trim().toLowerCase();
+  // Overrides stay in view while collapsed; opening adds the projects on Auto.
+  const shown = open
+    ? [...custom, ...auto].filter(
+        (project) => needle === "" || project.title.toLowerCase().includes(needle),
+      )
+    : custom;
+  const summary =
+    custom.length === 0
+      ? projects.length === 1
+        ? "1 project on Auto"
+        : `all ${projects.length} on Auto`
+      : auto.length === 0
+        ? `${custom.length} custom`
+        : `${custom.length} custom · ${auto.length} Auto`;
+
+  return (
+    <TooltipProvider delay={0} closeDelay={0}>
+      <div className="grid gap-1.5 pt-1 pb-3">
+        <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
+          {auto.length > 0 ? (
+            <DisclosureToggle open={open} onToggle={() => setOpen(!open)}>
+              Per-project save targets
+              <span className="font-normal text-muted-foreground">{summary}</span>
+            </DisclosureToggle>
+          ) : (
+            <p className="text-xs font-medium text-foreground">
+              Per-project save targets
+              <span className="ms-1.5 font-normal text-muted-foreground">{summary}</span>
+            </p>
+          )}
+          {open && projects.length > ITEM_FILTER_THRESHOLD ? (
+            <div className="w-48">
+              <Input
+                size="sm"
+                aria-label="Filter projects"
+                placeholder="Filter projects"
+                value={filter}
+                onChange={(event) => setFilter(event.target.value)}
+              />
+            </div>
+          ) : null}
+        </div>
+        {shown.map((project) => {
+          const override = hasOverride(project)
+            ? state.projectSaveDestinations[project.id]
+            : undefined;
+          const autoChoice = resolveAutoSaveDestination(state, project.id);
+          const autoLabel = autoChoice ? `Auto (${autoChoice.fullLabel})` : "Auto (choose in card)";
+          const currentValue =
+            override === undefined
+              ? SAVE_AUTO
+              : override === null
+                ? SAVE_OFF
+                : encodeSaveDestination(override);
+          const currentLabel =
+            override === undefined
+              ? autoLabel
+              : override === null
+                ? "Don't save"
+                : (choices.find((c) => c.value === currentValue)?.fullLabel ??
+                  "Auto (choose in card)");
+          return (
+            <div
+              key={project.id}
+              className="flex items-center justify-between gap-2 py-0.5 text-xs"
+            >
+              <InstantPathTooltip
+                path={project.workspaceRoot}
+                side="top"
+                render={<span className="truncate text-foreground" />}
+              >
+                {project.title}
+              </InstantPathTooltip>
+              <Select
+                value={currentValue}
+                disabled={disabled}
+                onValueChange={(value) => {
+                  if (value === null) return;
+                  const next =
+                    value === SAVE_AUTO
+                      ? "auto"
+                      : value === SAVE_OFF
+                        ? null
+                        : decodeSaveDestination(value);
+                  if (next === null && value !== SAVE_OFF) return;
+                  onChange(project.id, next);
+                }}
+              >
+                <SelectTrigger
+                  size="sm"
+                  aria-label={`Save destination for ${project.title}`}
+                  className="max-w-xs"
+                >
+                  <SelectValue>{currentLabel}</SelectValue>
+                </SelectTrigger>
+                <SelectPopup>
+                  <SelectItem value={SAVE_AUTO}>{autoLabel}</SelectItem>
+                  <SelectItem value={SAVE_OFF}>Don't save</SelectItem>
+                  {choices.map((choice) => (
+                    <SelectItem key={choice.value} value={choice.value}>
+                      {choice.fullLabel}
+                    </SelectItem>
+                  ))}
+                </SelectPopup>
+              </Select>
+            </div>
+          );
+        })}
+        {open && shown.length === 0 ? (
+          <p className="text-xs text-muted-foreground">No projects match “{filter}”.</p>
+        ) : null}
+      </div>
+    </TooltipProvider>
   );
 }
 

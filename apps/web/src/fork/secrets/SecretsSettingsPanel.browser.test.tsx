@@ -19,6 +19,7 @@ const state = vi.hoisted(() => ({
   projects: [] as Array<{
     readonly id: ProjectId;
     readonly title: string;
+    readonly workspaceRoot: string;
     readonly environmentId: EnvironmentId;
   }>,
   commands: new Map<string, Command>(),
@@ -78,8 +79,13 @@ const envId = EnvironmentId.make("environment");
 function setup() {
   state.commands.clear();
   state.projects = [
-    { id: projectA, title: "Alpha", environmentId: envId },
-    { id: projectB, title: "Beta", environmentId: envId },
+    {
+      id: projectA,
+      title: "Alpha",
+      workspaceRoot: "/Users/adam/repos/alpha",
+      environmentId: envId,
+    },
+    { id: projectB, title: "Beta", workspaceRoot: "/Users/adam/work/beta", environmentId: envId },
   ];
   state.server = {
     cliStatus: "ready",
@@ -215,6 +221,12 @@ describe("SecretsSettingsPanel", () => {
     await expect.element(screen.getByText("Work B")).toBeInTheDocument();
 
     await userEvent.click(screen.getByRole("button", { name: "Projects for Org B / Prod" }));
+    await userEvent.hover(screen.getByRole("menuitemcheckbox", { name: "Beta" }));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toBe(
+        "/Users/adam/work/beta",
+      ),
+    );
     await userEvent.click(screen.getByRole("menuitemcheckbox", { name: "Beta" }));
 
     await vi.waitFor(() =>
@@ -229,6 +241,145 @@ describe("SecretsSettingsPanel", () => {
           },
         },
       ]),
+    );
+  });
+
+  it("keeps synced collections in view and tucks the rest behind a filterable picker", async () => {
+    setup();
+    const folder = (index: number) => ({
+      id: `col-${index}`,
+      organizationId: "org",
+      organizationName: "Acme",
+      name: `Team ${index}`,
+    });
+    const available = Array.from({ length: 12 }, (_, index) => folder(index + 1));
+    const account = (id: string, label: string, synced: number) => ({
+      id,
+      label,
+      status: "ready" as const,
+      email: `${id}@acme.com`,
+      serverUrl: null,
+      loginCommand: null,
+      availableCollections: available,
+      selectedCollections: available.slice(0, synced),
+      items: [],
+      lastSyncedAt: null,
+      keepUnlocked: false,
+    });
+    state.server = { ...state.server, accounts: [account("acc-1", "Work", 2)] };
+    state.queried = state.server;
+    const saves: Array<unknown> = [];
+    state.commands.set("choose Bitwarden collections", async (input) => {
+      saves.push(input);
+      return AsyncResult.success(state.server);
+    });
+    await using screen = await render(<SecretsSettingsPanel environmentId={envId} />);
+
+    await expect
+      .element(screen.getByRole("button", { name: "Projects for Acme / Team 2" }))
+      .toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Acme / Team 3", exact: true }).query()).toBeNull();
+    expect(screen.getByRole("button", { name: "Save and sync" }).query()).toBeNull();
+
+    await userEvent.click(
+      screen.getByRole("button", { name: "Add collections or folders 10 available" }),
+    );
+    await userEvent.fill(screen.getByLabelText("Filter collections and folders for Work"), "12");
+    expect(screen.getByRole("checkbox", { name: "Acme / Team 3", exact: true }).query()).toBeNull();
+    await userEvent.click(screen.getByRole("checkbox", { name: "Acme / Team 12", exact: true }));
+    await userEvent.click(screen.getByRole("button", { name: /Add collections or folders/ }));
+
+    // The unsaved pick stays visible after the picker closes.
+    await expect
+      .element(screen.getByRole("checkbox", { name: "Acme / Team 12", exact: true }))
+      .toBeChecked();
+    await userEvent.click(screen.getByRole("button", { name: "Save and sync" }));
+    await vi.waitFor(() =>
+      expect(saves).toEqual([{ accountId: "acc-1", collectionIds: ["col-1", "col-2", "col-12"] }]),
+    );
+  });
+
+  it("opens the collection picker for an account with nothing synced", async () => {
+    setup();
+    const collection = {
+      id: "col-a",
+      organizationId: "org",
+      organizationName: null,
+      name: "Infra",
+    };
+    state.server = {
+      ...state.server,
+      accounts: [
+        {
+          id: "acc-1",
+          label: "Work",
+          status: "ready",
+          email: "adam@acme.com",
+          serverUrl: null,
+          loginCommand: null,
+          availableCollections: [collection],
+          selectedCollections: [],
+          items: [],
+          lastSyncedAt: null,
+          keepUnlocked: false,
+        },
+      ],
+    };
+    state.queried = state.server;
+    await using screen = await render(<SecretsSettingsPanel environmentId={envId} />);
+
+    await expect
+      .element(screen.getByRole("button", { name: "Choose collections or folders 1 available" }))
+      .toHaveAttribute("aria-expanded", "true");
+    await expect.element(screen.getByRole("checkbox")).not.toBeChecked();
+  });
+
+  it("collapses the usage example and the projects that save to Auto", async () => {
+    setup();
+    const collection = {
+      id: "col-a",
+      organizationId: "org",
+      organizationName: "Acme",
+      name: "Infra",
+    };
+    state.server = {
+      ...state.server,
+      accounts: [
+        {
+          id: "acc-1",
+          label: "Work",
+          status: "ready",
+          email: "adam@acme.com",
+          serverUrl: null,
+          loginCommand: null,
+          availableCollections: [collection],
+          selectedCollections: [collection],
+          items: [],
+          lastSyncedAt: null,
+          keepUnlocked: false,
+        },
+      ],
+      projectSaveDestinations: { [projectB]: null },
+    };
+    state.queried = state.server;
+    await using screen = await render(<SecretsSettingsPanel environmentId={envId} />);
+
+    expect(screen.getByText(/PGPASSWORD/).query()).toBeNull();
+    await userEvent.click(screen.getByRole("button", { name: "Show example" }));
+    await expect.element(screen.getByText(/PGPASSWORD/)).toBeInTheDocument();
+
+    await expect.element(screen.getByLabelText("Save destination for Beta")).toBeInTheDocument();
+    expect(screen.getByLabelText("Save destination for Alpha").query()).toBeNull();
+    await userEvent.click(
+      screen.getByRole("button", { name: "Per-project save targets 1 custom · 1 Auto" }),
+    );
+    await expect.element(screen.getByLabelText("Save destination for Alpha")).toBeInTheDocument();
+
+    await userEvent.hover(screen.getByText("Alpha", { exact: true }));
+    await vi.waitFor(() =>
+      expect(document.querySelector('[data-slot="tooltip-popup"]')?.textContent).toBe(
+        "/Users/adam/repos/alpha",
+      ),
     );
   });
 
