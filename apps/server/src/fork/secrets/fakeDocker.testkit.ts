@@ -3,15 +3,14 @@ import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
+import { RUNNER_CONTRACT } from "./DockerRunner.ts";
+
 const decodeJson = Schema.decodeUnknownSync(Schema.fromJsonString(Schema.Unknown));
 const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 /**
- * A stand-in for the Docker CLI. It keeps its engine state in the folder
- * `DOCKER_CONFIG` names (a variable T3 passes to Docker), logs every
- * invocation there, and runs `exec`'d programs on the host, mapping the
- * container's mount targets back to their sources so commands find the
- * workspace.
+ * Stand-in Docker CLI that keeps state in `DOCKER_CONFIG`, logs invocations,
+ * and runs `exec`'d programs on the host with container mount targets mapped back.
  */
 const FAKE_DOCKER_SCRIPT = String.raw`#!/usr/bin/env node
 "use strict";
@@ -41,7 +40,7 @@ switch (args[0]) {
     out(JSON.stringify({ Os: "linux", Version: "29.0.0" }) + "\n");
   case "image":
     if (!state.built) process.exit(1);
-    out("1\n");
+    out("__RUNNER_CONTRACT__\n");
   case "build": {
     const dockerfile = fs.readFileSync(0, "utf8");
     fs.writeFileSync(path.join(dir, "Dockerfile"), dockerfile);
@@ -158,7 +157,10 @@ export const installFakeDocker = Effect.fn("installFakeDocker")(function* (input
   // Named outright: the PATH Docker gets in tests may not lead to node.
   yield* fileSystem.writeFileString(
     path.join(input.binDirectory, input.name ?? "docker"),
-    FAKE_DOCKER_SCRIPT.replace("#!/usr/bin/env node", `#!${process.execPath}`),
+    FAKE_DOCKER_SCRIPT.replace("#!/usr/bin/env node", `#!${process.execPath}`).replace(
+      "__RUNNER_CONTRACT__",
+      RUNNER_CONTRACT,
+    ),
     { mode: 0o755 },
   );
   if (input.state !== undefined) yield* writeFakeDocker(input.stateDirectory, input.state);

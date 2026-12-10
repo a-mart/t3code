@@ -99,8 +99,8 @@ Docker; the first build downloads about 400 MB and takes a few minutes.
 
 In Docker, a command:
 
-- runs in a Debian container with bash, git, ssh, curl, jq, rsync, node, npm, pnpm, python3, psql, and
-  build tools, as an unprivileged user with a read-only system;
+- runs in a Debian container with bash, git, ssh, cloudflared, curl, jq, rsync, node, npm, pnpm,
+  python3, psql, and build tools, as an unprivileged user with a read-only system;
 - sees only the project folder, at `/workspace`, plus a linked worktree's git directory;
 - starts from a clean environment with only the secrets it asked for, which never appear in Docker's
   settings or logs;

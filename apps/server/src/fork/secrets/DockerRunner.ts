@@ -40,8 +40,13 @@ import {
 } from "./SecureExec.ts";
 
 /** Bump with any change to the Dockerfile or to what the executor expects of the image. */
-const RUNNER_CONTRACT = "1";
+export const RUNNER_CONTRACT = "2";
 export const RUNNER_IMAGE = `t3-secure-runner:${RUNNER_CONTRACT}`;
+const CLOUDFLARED_VERSION = "2026.12.0";
+const CLOUDFLARED_SHA256 = {
+  amd64: "55a73f40dfac9bee4a3bde83d8e8ff9364ba35816c4921adca949dc4fb9ba3ef",
+  arm64: "113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373",
+} as const;
 const LABEL = "dev.t3.secure";
 const RUN_AS = "65532:65532";
 const IDLE_AFTER = Duration.hours(1);
@@ -68,7 +73,6 @@ const MAX_SSH_FILE_BYTES = 256 * 1024;
  * current user work without running as root.
  */
 const RUNNER_DOCKERFILE = `FROM node:22.19.0-bookworm-slim@sha256:4a4884e8a44826194dff92ba316264f392056cbe243dcc9fd3551e71cea02b90
-LABEL ${LABEL}.runner-contract="${RUNNER_CONTRACT}"
 ENV COREPACK_HOME=/usr/local/share/corepack
 RUN apt-get update \\
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \\
@@ -84,6 +88,18 @@ RUN apt-get update \\
     && for tool in bash cc curl git jq node npm pnpm psql python3 rsync script ssh ssh-agent ssh-add; do \\
       command -v "$tool" >/dev/null || exit 1; \\
     done
+RUN arch="$(dpkg --print-architecture)" \\
+    && case "$arch" in \\
+      amd64) sha="${CLOUDFLARED_SHA256.amd64}" ;; \\
+      arm64) sha="${CLOUDFLARED_SHA256.arm64}" ;; \\
+      *) echo "unsupported arch: $arch" >&2; exit 1 ;; \\
+    esac \\
+    && curl -fsSL --retry 3 --connect-timeout 30 "https://github.com/cloudflare/cloudflared/releases/download/${CLOUDFLARED_VERSION}/cloudflared-linux-$arch" \\
+      -o /usr/local/bin/cloudflared \\
+    && printf '%s  /usr/local/bin/cloudflared\\n' "$sha" | sha256sum -c - \\
+    && chmod 0555 /usr/local/bin/cloudflared \\
+    && cloudflared --version >/dev/null
+LABEL ${LABEL}.runner-contract="${RUNNER_CONTRACT}"
 `;
 
 /** Where the executor keeps things; tests replace it to run the executor on the host. */
