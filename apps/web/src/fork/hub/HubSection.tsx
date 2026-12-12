@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork UI ships in English only */
 import {
   AuthProvidersManageScope,
   ProviderDriverKind,

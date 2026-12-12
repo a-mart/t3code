@@ -85,7 +85,7 @@ fork/sync-upstream.sh <tag>           # a specific upstream tag
 fork/sync-upstream.sh upstream/main   # unreleased upstream work
 ```
 
-The script merges into `main`, installs dependencies, typechecks, and runs the tests the fork changed.
+The script merges into `main`, installs dependencies, runs `vp run check` (format, lint, types), and runs the tests the fork changed.
 It never pushes. On a conflict it stops and lists the files: keep upstream's version, re-apply the
 fork's change, `git add` and `git commit --no-edit`, then re-run the script to check. `git rerere` is
 on, so a resolution made once is replayed on later syncs.

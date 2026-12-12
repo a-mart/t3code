@@ -1,3 +1,4 @@
+// oxlint-disable t3code/no-mock-soup-in-tests -- fakes the upstream projection, event sink and thread services at the seam
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
 import {
@@ -86,8 +87,7 @@ const harness = (input: {
         }),
         IdAllocator.layer,
         ThreadCommandExecutor.layer,
-        NodeCrypto.layer,
-      ),
+      ).pipe(Layer.provideMerge(NodeCrypto.layer)),
     ),
   );
   const promote = (threadId: ThreadId) =>

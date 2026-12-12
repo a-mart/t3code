@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork UI ships in English only */
 import { KeyRoundIcon, BlocksIcon } from "lucide-react";
 import type { ComponentType } from "react";
 

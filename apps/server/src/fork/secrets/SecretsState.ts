@@ -240,12 +240,11 @@ export const saveSecretsFile = Effect.fn("SecretsState.save")(function* (
     yield* fileSystem.rename(temporary, filePath);
   }).pipe(
     Effect.catch(() =>
-      fileSystem
-        .remove(temporary)
-        .pipe(
-          Effect.ignore,
-          Effect.andThen(Effect.fail(new ForkSecretsError({ reason: "persist_failed" }))),
-        ),
+      fileSystem.remove(temporary).pipe(
+        Effect.ignore,
+        // oxlint-disable-next-line t3code/require-error-cause -- ForkSecretsError is a wire error that carries only a reason code
+        Effect.andThen(Effect.fail(new ForkSecretsError({ reason: "persist_failed" }))),
+      ),
     ),
   );
 });

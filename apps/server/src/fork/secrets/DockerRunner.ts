@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - container names hash their session and folder synchronously.
+// oxlint-disable effecttsgo/node-builtin-import -- container names hash their session and folder synchronously.
 /**
  * Runs `secure_bash` commands in hardened Linux containers through Docker on Windows.
  * Containers hold only the workspace, retire on lock/revocation/idle, and self-stop if T3 dies.

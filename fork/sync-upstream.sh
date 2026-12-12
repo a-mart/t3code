@@ -59,8 +59,8 @@ echo "Installing dependencies..."
 with_node vp i
 
 echo
-echo "Typechecking..."
-with_node vp run typecheck
+echo "Checking (format, lint, types)..."
+with_node vp run check
 
 # Upstream CI runs on x64 Linux. These upstream tests fail on an arm64 Mac with
 # or without the fork, so they are skipped here (|-separated test names).

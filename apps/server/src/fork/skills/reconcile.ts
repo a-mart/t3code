@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Windows junctions need fs.symlink's type argument, and hashes are synchronous.
+// oxlint-disable effecttsgo/node-builtin-import -- Windows junctions need fs.symlink's type argument, and hashes are synchronous.
 import type {
   ForkSkillConflict,
   ForkSkillsInstructionFile,

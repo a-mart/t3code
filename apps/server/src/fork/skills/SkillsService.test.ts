@@ -1,4 +1,5 @@
-// @effect-diagnostics nodeBuiltinImport:off - fixtures drive a real bare git repo synchronously.
+// oxlint-disable t3code/no-mock-soup-in-tests -- fakes the upstream services SkillsService calls; fork services have no Story harness
+// oxlint-disable effecttsgo/node-builtin-import -- fixtures drive a real bare git repo synchronously.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { describe, expect, it } from "@effect/vitest";
 import { EnvironmentId } from "@t3tools/contracts";

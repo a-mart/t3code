@@ -1,16 +1,6 @@
-/**
- * Runs one `secure_bash` command on this host with secret values in its
- * environment. Each run gets a private TMPDIR and its own process group, and
- * the group is terminated when the shell exits, so no process holding a value
- * outlives the call. Output is returned raw; the caller redacts it.
- *
- * Given a nono executable, the command runs inside its sandbox instead: a
- * clean environment, an empty HOME that is deleted afterwards, writes only to
- * the workspace (with its git directories), the private TMPDIR, and the shared
- * temp folders nono's own policy allows, and none of the host's credentials.
- * This guards against careless commands, not hostile ones: the agent's
- * ordinary shell still runs unsandboxed.
- */
+// The process group is terminated when the shell exits, so no process holding a value outlives
+// the call. Output is returned raw; the caller redacts it. The nono sandbox guards against
+// careless commands, not hostile ones: the agent's ordinary shell still runs unsandboxed.
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";

@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - pinning test archives needs a synchronous digest, and
+// oxlint-disable effecttsgo/node-builtin-import -- pinning test archives needs a synchronous digest, and
 // signing in runs the shown command in a shell.
 import * as EffectNodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";

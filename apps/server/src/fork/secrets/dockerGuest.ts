@@ -5,14 +5,9 @@
  * can run the executor directly on the host.
  */
 
-/**
- * Runs one command: a clean environment, a private TMPDIR, the values, an
- * ssh-agent for its keys, and the host's SSH known_hosts and config in HOME. Like a command on the host, the shell's whole process
- * group is ended when it exits. A failure before the command starts exits 125
- * with a `t3-secure-executor:` line on stderr. Its last stderr line, the
- * frame's `done` code, comes only after cleanup, so a host that doesn't see it
- * can't know the command and its ssh-agent are gone.
- */
+// A failure before the command starts exits 125 with a `t3-secure-executor:` line on stderr. The
+// last stderr line, the frame's `done` code, comes only after cleanup, so a host that doesn't see
+// it can't know the command and its ssh-agent are gone.
 export const GUEST_EXECUTOR_SOURCE = String.raw`
 "use strict";
 const fs = require("node:fs");

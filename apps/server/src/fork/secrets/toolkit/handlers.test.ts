@@ -1,3 +1,4 @@
+// oxlint-disable t3code/no-mock-soup-in-tests -- fakes the upstream services the handlers call; fork services have no Story harness
 import { describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
@@ -163,12 +164,14 @@ const runTool = (input: {
             input.onRun?.({ projectId: save.projectId, cwd: save.cwd, aliases: [save.alias] });
             yield* save.authorize.pipe(
               Effect.mapError(
+                // oxlint-disable-next-line t3code/require-error-cause -- test fake maps any failure to a fixed reason
                 () => new SecretsService.SecureCommandError({ reason: "run_stopped" }),
               ),
             );
             if (save.source._tag === "Ref") {
               yield* save.source.consume.pipe(
                 Effect.mapError(
+                  // oxlint-disable-next-line t3code/require-error-cause -- test fake maps any failure to a fixed reason
                   () => new SecretsService.SecureCommandError({ reason: "value_invalid" }),
                 ),
               );

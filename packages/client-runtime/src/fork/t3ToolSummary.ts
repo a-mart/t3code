@@ -1,3 +1,4 @@
+/* oxlint-disable t3code/no-untranslated-copy -- fork UI ships in English only */
 import type { ForkT3McpToolSummaryAction } from "@t3tools/shared/t3McpToolPresentation";
 
 /** Group summaries for the fork's T3 tools, such as "Ran 2 commands with secrets". */

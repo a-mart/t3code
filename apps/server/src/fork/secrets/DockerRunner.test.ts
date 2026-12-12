@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - tests hash the state folder and run the guest programs directly.
+// oxlint-disable effecttsgo/node-builtin-import -- tests hash the state folder and run the guest programs directly.
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import { ProjectId } from "@t3tools/contracts";

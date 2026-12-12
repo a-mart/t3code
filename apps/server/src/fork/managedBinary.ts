@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off - Effect has no incremental digest or gunzip.
+// oxlint-disable effecttsgo/node-builtin-import -- Effect has no incremental digest or gunzip.
 /**
  * Installs pinned official releases of the host tools fork features drive,
  * such as `bw` and `nono`, under `<stateDir>/fork/bin`. Each release is pinned
@@ -66,6 +66,7 @@ export const singleFileZip =
           onError: () => new ManagedInstallError(),
         }).pipe(Stream.run(fileSystem.sink(destination, { flag: "wx", mode: 0o700 })));
       }),
+      // oxlint-disable-next-line t3code/require-error-cause -- callers only report that the pinned install failed
     ).pipe(Effect.mapError(() => new ManagedInstallError()));
 
 const decodeField = (header: Uint8Array, start: number, length: number) => {
@@ -113,6 +114,7 @@ export const singleFileTarGz =
       const entry = singleTarEntry(tar, name);
       if (entry === null) return yield* new ManagedInstallError();
       yield* fileSystem.writeFile(destination, entry, { flag: "wx", mode: 0o700 });
+      // oxlint-disable-next-line t3code/require-error-cause -- callers only report that the pinned install failed
     }).pipe(Effect.mapError(() => new ManagedInstallError()));
 
 /** Streams the pinned archive to disk, checking its size and digest as it arrives. */
@@ -176,6 +178,7 @@ export const installPinnedRelease = Effect.fn("ManagedBinary.install")(function*
   ).pipe(
     Effect.timeout(INSTALL_TIMEOUT),
     Effect.catchDefect(() => Effect.fail(new ManagedInstallError())),
+    // oxlint-disable-next-line t3code/require-error-cause -- callers only report that the pinned install failed
     Effect.mapError(() => new ManagedInstallError()),
   );
 });

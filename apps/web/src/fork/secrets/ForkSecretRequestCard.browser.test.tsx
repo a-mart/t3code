@@ -1,3 +1,4 @@
+// oxlint-disable t3code/no-mock-soup-in-tests -- fork card is tested against mocked RPC atoms
 import {
   EnvironmentId,
   FORK_SECRET_SAVE_TURN_ITEM_PREFIX,

@@ -1,16 +1,7 @@
-/**
- * Removes delivered secret values from command output before it reaches an
- * agent. MCP results return whole, so this works on complete per-stream
- * buffers instead of streaming chunks. Matching runs on a byte-exact latin1
- * view, so invalid UTF-8 around a value can't hide it.
- *
- * Values and their base64 and hex forms are looked for in the output and in
- * copies of it with percent escapes decoded, JSON escapes decoded, and wrapped
- * lines joined (in the output and in each decoded copy), so the choices an
- * encoder makes (which characters to escape, hex case, line width) don't
- * matter. Exact matching catches accidental reflection; it can't recognize a
- * value a command deliberately transforms.
- */
+// Matching runs on a byte-exact latin1 view so invalid UTF-8 can't hide a value. Values and their
+// base64/hex forms are also matched after decoding percent and JSON escapes and joining wrapped
+// lines, so encoder choices don't matter. This catches accidental reflection, not a value a
+// command deliberately transforms.
 
 const MAX_PATTERN_BYTES = 16 * 1024 * 1024;
 // Forge's thresholds: shorter or more repetitive values match ordinary output.

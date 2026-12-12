@@ -154,6 +154,7 @@ const make = Effect.gen(function* () {
   const saveSettings = (settings: SettingsFile) =>
     encodeSettings(settings).pipe(
       Effect.flatMap((text) => writeAtomic(settingsPath, text)),
+      // oxlint-disable-next-line t3code/require-error-cause -- ForkSkillsError is a wire error that carries only a reason code
       Effect.mapError(() => new ForkSkillsError({ reason: "persist_failed" })),
     );
   const loadOwned = fs.readFileString(ownedPath).pipe(
@@ -480,6 +481,7 @@ const make = Effect.gen(function* () {
             yield* fs.makeDirectory(path.dirname(target), { recursive: true });
             yield* fs.writeFileString(target, file.content);
           }
+          // oxlint-disable-next-line t3code/require-error-cause -- ForkSkillsError is a wire error that carries only a reason code
         }).pipe(Effect.mapError(() => new ForkSkillsError({ reason: "persist_failed" })));
         yield* git(["add", "--all", "--", relative]);
         const staged = yield* git(["diff", "--cached", "--name-only"]);

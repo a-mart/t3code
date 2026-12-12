@@ -1,11 +1,5 @@
-/**
- * Finds, checks, and installs nono (github.com/nolabs-ai/nono), the sandbox
- * secret-backed commands run in while Settings → Secrets → "Run secret
- * commands in a sandbox" is on.
- *
- * A nono counts only once it has applied a sandbox on this host: Linux needs a
- * kernel with Landlock, so a copy can be present and still unable to sandbox.
- */
+// A nono (github.com/nolabs-ai/nono) counts only once it has applied a sandbox on this host:
+// Linux needs a kernel with Landlock, so a copy can be present and still unable to sandbox.
 import { ForkSecretsError, type ForkSecretsFailureReason } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";

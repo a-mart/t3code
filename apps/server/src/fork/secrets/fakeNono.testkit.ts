@@ -1,4 +1,3 @@
-// @effect-diagnostics nodeBuiltinImport:off - zlib's gzip for test archives.
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";

@@ -269,6 +269,7 @@ export const layer = McpToolAccess.toLayer(SecretsToolkit, {
         .pipe(
           Effect.mapError(
             () =>
+              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire error; the message names the step that failed
               new OrchestratorMcpFailure({
                 code: "orchestration_error",
                 message: "Could not load the active run for this thread.",
@@ -349,6 +350,7 @@ export const layer = McpToolAccess.toLayer(SecretsToolkit, {
           .pipe(
             Effect.mapError(
               () =>
+                // oxlint-disable-next-line t3code/require-error-cause -- MCP wire error; the message names the step that failed
                 new OrchestratorMcpFailure({
                   code: "orchestration_error",
                   message: "Could not record the Bitwarden save approval card.",
