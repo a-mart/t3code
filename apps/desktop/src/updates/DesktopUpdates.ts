@@ -350,9 +350,8 @@ function shouldBroadcastDownloadProgress(
     return true;
   }
 
-  const previousStep = Math.floor(currentPercent / 10);
-  const nextStep = Math.floor(nextPercent / 10);
-  return nextStep !== previousStep || nextPercent === 100;
+  // fork: slow transfers can spend minutes inside a single 10% milestone.
+  return Math.floor(currentPercent) !== Math.floor(nextPercent) || nextPercent === 100;
 }
 
 function getAutoUpdateDisabledReason(args: {
@@ -751,9 +750,7 @@ export const make = Effect.gen(function* () {
         return { accepted: true, completed: false };
       }
       yield* setState(reduceDesktopUpdateStateOnDownloadStart(state));
-      yield* electronUpdater.setDisableDifferentialDownload(
-        isArm64HostRunningIntelBuild(environment.runtimeInfo),
-      );
+      yield* electronUpdater.setDisableDifferentialDownload(true); // fork: only full downloads resume on a slow connection.
       yield* logUpdaterInfo("downloading update");
       yield* electronUpdater.downloadUpdate;
       return { accepted: true, completed: true };
@@ -1465,9 +1462,7 @@ export const make = Effect.gen(function* () {
       yield* electronUpdater.setAutoDownload(false);
       yield* electronUpdater.setAutoInstallOnAppQuit(false);
       yield* applyAutoUpdaterChannel(settings.updateChannel);
-      yield* electronUpdater.setDisableDifferentialDownload(
-        isArm64HostRunningIntelBuild(environment.runtimeInfo),
-      );
+      yield* electronUpdater.setDisableDifferentialDownload(true); // fork: only full downloads resume on a slow connection.
 
       if (isArm64HostRunningIntelBuild(environment.runtimeInfo)) {
         yield* logUpdaterInfo(

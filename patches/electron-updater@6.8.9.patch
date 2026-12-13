@@ -2,7 +2,7 @@ diff --git a/out/electronHttpExecutor.js b/out/electronHttpExecutor.js
 index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b0d202ca5 100644
 --- a/out/electronHttpExecutor.js
 +++ b/out/electronHttpExecutor.js
-@@ -3,7 +3,34 @@ Object.defineProperty(exports, "__esModule", { value: true });
+@@ -3,7 +3,37 @@ Object.defineProperty(exports, "__esModule", { value: true });
  exports.ElectronHttpExecutor = exports.NET_SESSION_NAME = void 0;
  exports.getNetSession = getNetSession;
  const builder_util_runtime_1 = require("builder-util-runtime");
@@ -11,6 +11,9 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
  exports.NET_SESSION_NAME = "electron-updater";
 +// A stall on a slow link is retried, resuming after the bytes earlier attempts wrote.
 +const DOWNLOAD_STALL_RETRIES = 3;
++// fork: only digest-checked downloads can reconnect on low throughput. Leave the last
++// attempt on the idle timeout alone so a consistently slow link can still finish.
++const watchThroughput = new WeakSet();
 +function isDownloadStall(error) {
 +    return error != null && (error.message === "Request timed out" || error.message === "net::ERR_TIMED_OUT");
 +}
@@ -37,7 +40,7 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
  function getNetSession() {
      return require("electron").session.fromPartition(exports.NET_SESSION_NAME, {
          cache: false,
-@@ -16,27 +43,133 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
+@@ -16,27 +46,141 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
          this.cachedSession = null;
      }
      async download(url, destination, options) {
@@ -48,7 +51,12 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +        for (let attempt = 0;; attempt++) {
 +            const offset = held.bytes;
 +            try {
-+                return await this.downloadFrom(url, destination, options, held);
++                // fork: ask GitHub for a fresh redirect instead of reusing a slow asset URL.
++                const source = new URL(url);
++                if (attempt > 0 && source.hostname === "github.com" && source.pathname.startsWith("/a-mart/t3code/releases/download/")) {
++                    source.searchParams.set("retry", String(Date.now()));
++                }
++                return await this.downloadFrom(source, destination, options, held, attempt);
 +            }
 +            catch (e) {
 +                // A 416 refuses the range; the digest decides whether the file already holds the release.
@@ -69,7 +77,7 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +    }
 +    // Appends from `offset` when the server answers the Range with 206, then checks the digest over
 +    // the whole file so the bytes from earlier attempts are verified too. A 200 starts over.
-+    downloadFrom(url, destination, options, held) {
++    downloadFrom(url, destination, options, held, attempt) {
 +        const offset = held.bytes;
 +        const cancellationToken = options.cancellationToken;
 +        return new Promise((resolve, reject) => {
@@ -142,6 +150,9 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +                            callback(new Error(`checksum mismatch: expected ${options.sha2} but got ${sha2Header} (X-Checksum-Sha2 header)`));
 +                            return;
 +                        }
++                        if (attempt < DOWNLOAD_STALL_RETRIES && (options.sha512 || options.sha2)) {
++                            watchThroughput.add(response);
++                        }
 +                        const start = resumed ? offset : 0;
 +                        const streams = [];
 +                        const contentLength = (0, builder_util_runtime_1.safeGetHeader)(response, "content-length");
@@ -187,7 +198,7 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
          });
      }
      createRequest(options, callback) {
-@@ -61,6 +194,35 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
+@@ -61,6 +205,51 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
          }
          return request;
      }
@@ -211,7 +222,23 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +        };
 +        request.on("response", (response) => {
 +            arm();
-+            response.on("data", arm);
++            // fork: match the server updater's 3 MiB/min minimum. A trickle resets the idle timer.
++            let windowStart = Date.now();
++            let bytes = 0;
++            response.on("data", chunk => {
++                arm();
++                if (!watchThroughput.has(response)) return;
++                bytes += chunk.length;
++                const now = Date.now();
++                if (now - windowStart < 60000) return;
++                if (bytes < 3 * 1024 * 1024) {
++                    clear();
++                    callback(new Error("Request timed out"));
++                    request.abort();
++                }
++                windowStart = now;
++                bytes = 0;
++            });
 +            response.on("end", clear);
 +            response.on("aborted", clear);
 +            response.on("error", clear);

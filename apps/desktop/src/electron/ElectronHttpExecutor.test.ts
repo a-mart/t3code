@@ -191,6 +191,42 @@ describe("ElectronHttpExecutor idle timeout", () => {
     expect(download.read()).toBe(LARGE_RELEASE);
   });
 
+  // fork: a trickle keeps the idle timer alive even when an update would take hours.
+  it("resumes a trickling release from committed bytes and verifies the whole file", async () => {
+    using download = startDownload("", LARGE_RELEASE);
+    const [{ request }] = await download.first;
+    const response = startResponse(request, 200, {
+      "content-length": String(LARGE_RELEASE.length),
+    });
+    const file = vi.mocked(fsModule.createWriteStream).mock.results[0]!.value as NodeFS.WriteStream;
+    const retry = download.nextRequest();
+    const closed = NodeEvents.EventEmitter.once(file, "close");
+    const committed = NodeEvents.EventEmitter.once(file, "drain");
+    response.write(PREFIX.slice(0, -2));
+    await committed;
+    await vi.advanceTimersByTimeAsync(30_000);
+    response.write("a");
+    await vi.advanceTimersByTimeAsync(30_000);
+    response.write("a");
+    expect(request.abort).toHaveBeenCalledOnce();
+    await closed;
+    await vi.advanceTimersByTimeAsync(2_000);
+    const next = await retry;
+    const offset = file.bytesWritten;
+    expect(offset).toBeGreaterThan(0);
+    expect(next.headers.Range).toBe(`bytes=${offset}-`);
+    respond(
+      next.request,
+      206,
+      {
+        "content-range": `bytes ${offset}-${LARGE_RELEASE.length - 1}/${LARGE_RELEASE.length}`,
+      },
+      LARGE_RELEASE.slice(offset),
+    );
+    await expect(download.result).resolves.toBe(download.destination);
+    expect(download.read()).toBe(LARGE_RELEASE);
+  });
+
   it("fails a resumed download whose earlier bytes do not match the release", async () => {
     using download = startDownload("", LARGE_RELEASE);
 
