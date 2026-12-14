@@ -48,7 +48,11 @@ function startDownload(onDisk: string, release = RELEASE) {
   const createReadStream = vi.spyOn(fsModule, "createReadStream");
   const created = new NodeEvents.EventEmitter();
   let requestCount = 0;
+  const closeAllConnections = vi.fn(() => Promise.resolve());
   const executor = new ElectronHttpExecutor();
+  (
+    executor as unknown as { cachedSession: { closeAllConnections: () => Promise<void> } }
+  ).cachedSession = { closeAllConnections };
   executor.createRequest = (options: { headers: Record<string, string> }, callback) => {
     const request = Object.assign(new NodeEvents.EventEmitter(), { abort: vi.fn(), end: vi.fn() });
     request.on("response", callback);
@@ -106,6 +110,7 @@ function startDownload(onDisk: string, release = RELEASE) {
         });
       }),
     requestCount: () => requestCount,
+    closeAllConnections,
     read: () => NodeFS.readFileSync(destination, "utf8"),
     [Symbol.dispose]: () => {
       createWriteStream.mockRestore();
@@ -191,8 +196,8 @@ describe("ElectronHttpExecutor idle timeout", () => {
     expect(download.read()).toBe(LARGE_RELEASE);
   });
 
-  // fork: a trickle keeps the idle timer alive even when an update would take hours.
-  it("resumes a trickling release from committed bytes and verifies the whole file", async () => {
+  // fork: a trickle keeps the idle timer alive; reconnect on a fresh TCP socket after 15s.
+  it("closes pooled connections and resumes a trickling release after 15s", async () => {
     using download = startDownload("", LARGE_RELEASE);
     const [{ request }] = await download.first;
     const response = startResponse(request, 200, {
@@ -204,14 +209,15 @@ describe("ElectronHttpExecutor idle timeout", () => {
     const committed = NodeEvents.EventEmitter.once(file, "drain");
     response.write(PREFIX.slice(0, -2));
     await committed;
-    await vi.advanceTimersByTimeAsync(30_000);
-    response.write("a");
-    await vi.advanceTimersByTimeAsync(30_000);
-    response.write("a");
+    // First 15s window saw 1 MiB (>= 768 KiB), so it resets; the next 15s window trickles 2 bytes.
+    await vi.advanceTimersByTimeAsync(15_000);
+    response.write("aa");
+    await vi.advanceTimersByTimeAsync(15_000);
     expect(request.abort).toHaveBeenCalledOnce();
     await closed;
-    await vi.advanceTimersByTimeAsync(2_000);
+    await vi.advanceTimersByTimeAsync(1_000);
     const next = await retry;
+    expect(download.closeAllConnections).toHaveBeenCalledOnce();
     const offset = file.bytesWritten;
     expect(offset).toBeGreaterThan(0);
     expect(next.headers.Range).toBe(`bytes=${offset}-`);
@@ -223,6 +229,30 @@ describe("ElectronHttpExecutor idle timeout", () => {
       },
       LARGE_RELEASE.slice(offset),
     );
+    await expect(download.result).resolves.toBe(download.destination);
+    expect(download.read()).toBe(LARGE_RELEASE);
+  });
+
+  // fork: transient HTTP/2 or TCP resets close pooled sockets and resume from committed bytes.
+  it("resumes after a mid-stream HTTP/2 protocol error on a fresh connection", async () => {
+    using download = startDownload("", LARGE_RELEASE);
+    const [{ request }] = await download.first;
+    const response = startResponse(request, 200, {
+      "content-length": String(LARGE_RELEASE.length),
+    });
+    const file = vi.mocked(fsModule.createWriteStream).mock.results[0]!.value as NodeFS.WriteStream;
+    const committed = NodeEvents.EventEmitter.once(file, "drain");
+    response.write(PREFIX);
+    await committed;
+    const closed = NodeEvents.EventEmitter.once(file, "close");
+    const retry = download.nextRequest();
+    response.emit("error", new Error("net::ERR_HTTP2_PROTOCOL_ERROR"));
+    await closed;
+    await vi.advanceTimersByTimeAsync(2_000);
+    const next = await retry;
+    expect(download.closeAllConnections).toHaveBeenCalledOnce();
+    expect(next.headers.Range).toBe(`bytes=${PREFIX.length}-`);
+    respond(next.request, 206, { "content-range": RESUMED_RANGE }, "world");
     await expect(download.result).resolves.toBe(download.destination);
     expect(download.read()).toBe(LARGE_RELEASE);
   });

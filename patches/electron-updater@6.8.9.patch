@@ -1,8 +1,8 @@
 diff --git a/out/electronHttpExecutor.js b/out/electronHttpExecutor.js
-index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b0d202ca5 100644
+index 0ae9e11..90122d0 100644
 --- a/out/electronHttpExecutor.js
 +++ b/out/electronHttpExecutor.js
-@@ -3,7 +3,37 @@ Object.defineProperty(exports, "__esModule", { value: true });
+@@ -3,7 +3,54 @@ Object.defineProperty(exports, "__esModule", { value: true });
  exports.ElectronHttpExecutor = exports.NET_SESSION_NAME = void 0;
  exports.getNetSession = getNetSession;
  const builder_util_runtime_1 = require("builder-util-runtime");
@@ -11,11 +11,28 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
  exports.NET_SESSION_NAME = "electron-updater";
 +// A stall on a slow link is retried, resuming after the bytes earlier attempts wrote.
 +const DOWNLOAD_STALL_RETRIES = 3;
-+// fork: only digest-checked downloads can reconnect on low throughput. Leave the last
-+// attempt on the idle timeout alone so a consistently slow link can still finish.
++// fork: GitHub CDN occasionally assigns a TCP socket that crawls at ~20-30 KB/s while a fresh
++// TCP socket gets 10+ MB/s. Detect slow streams quickly and close Chromium's pooled HTTP/2
++// sockets so retries open a fresh TCP connection instead of reusing the throttled one.
++const THROUGHPUT_WINDOW_MS = 15000;
++const THROUGHPUT_MIN_BYTES = 768 * 1024;
++const THROUGHPUT_RECONNECTS = 8;
++const THROUGHPUT_PROGRESS_RESET_BYTES = 5 * 1024 * 1024;
 +const watchThroughput = new WeakSet();
++function isDownloadTooSlow(error) {
++    return error != null && error.message === "Download too slow";
++}
 +function isDownloadStall(error) {
-+    return error != null && (error.message === "Request timed out" || error.message === "net::ERR_TIMED_OUT");
++    if (error == null || typeof error.message !== "string") {
++        return false;
++    }
++    return (error.message === "Request timed out" ||
++        error.message === "Request has been aborted by the server" ||
++        error.message === "net::ERR_TIMED_OUT" ||
++        error.message === "net::ERR_CONNECTION_RESET" ||
++        error.message === "net::ERR_CONNECTION_CLOSED" ||
++        error.message === "net::ERR_HTTP2_PROTOCOL_ERROR" ||
++        error.message === "net::ERR_INCOMPLETE_CHUNKED_ENCODING");
 +}
 +// doDownload turns any status >= 400 into this error before a response handler sees it.
 +function isRangeNotSatisfiable(error) {
@@ -40,7 +57,7 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
  function getNetSession() {
      return require("electron").session.fromPartition(exports.NET_SESSION_NAME, {
          cache: false,
-@@ -16,27 +46,141 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
+@@ -16,27 +63,166 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
          this.cachedSession = null;
      }
      async download(url, destination, options) {
@@ -48,6 +65,8 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +        // Only bytes this call wrote are resumed: the differential downloader leaves its own output
 +        // at the same destination, and an attempt that fails before headers keeps the last count.
 +        const held = { bytes: 0 };
++        let stallAttempts = 0;
++        let slowAttempts = 0;
 +        for (let attempt = 0;; attempt++) {
 +            const offset = held.bytes;
 +            try {
@@ -56,7 +75,7 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +                if (attempt > 0 && source.hostname === "github.com" && source.pathname.startsWith("/a-mart/t3code/releases/download/")) {
 +                    source.searchParams.set("retry", String(Date.now()));
 +                }
-+                return await this.downloadFrom(source, destination, options, held, attempt);
++                return await this.downloadFrom(source, destination, options, held, slowAttempts < THROUGHPUT_RECONNECTS);
 +            }
 +            catch (e) {
 +                // A 416 refuses the range; the digest decides whether the file already holds the release.
@@ -65,19 +84,42 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +                    await verifyFile(destination, digest, options.cancellationToken);
 +                    return destination;
 +                }
-+                if (attempt >= DOWNLOAD_STALL_RETRIES || !isDownloadStall(e)) {
++                // fork: reset consecutive retry counts after meaningful progress.
++                if (held.bytes - offset >= THROUGHPUT_PROGRESS_RESET_BYTES) {
++                    stallAttempts = 0;
++                    slowAttempts = 0;
++                }
++                const slow = isDownloadTooSlow(e);
++                if (slow) {
++                    if (slowAttempts >= THROUGHPUT_RECONNECTS) {
++                        throw e;
++                    }
++                    slowAttempts++;
++                }
++                else if (isDownloadStall(e)) {
++                    if (stallAttempts >= DOWNLOAD_STALL_RETRIES) {
++                        throw e;
++                    }
++                    stallAttempts++;
++                }
++                else {
 +                    throw e;
 +                }
++                // fork: drop pooled HTTP/2 sockets in this session so the retry opens a new TCP socket.
++                if (this.cachedSession != null && typeof this.cachedSession.closeAllConnections === "function") {
++                    await this.cachedSession.closeAllConnections().catch(() => {});
++                }
++                const delayMs = slow ? 1000 : 2000 * 2 ** (stallAttempts - 1);
++                await options.cancellationToken.createPromise((resolve, reject, onCancel) => {
++                    const timer = setTimeout(resolve, delayMs);
++                    onCancel(() => clearTimeout(timer));
++                });
 +            }
-+            await options.cancellationToken.createPromise((resolve, reject, onCancel) => {
-+                const timer = setTimeout(resolve, 2000 * 2 ** attempt);
-+                onCancel(() => clearTimeout(timer));
-+            });
 +        }
 +    }
 +    // Appends from `offset` when the server answers the Range with 206, then checks the digest over
 +    // the whole file so the bytes from earlier attempts are verified too. A 200 starts over.
-+    downloadFrom(url, destination, options, held, attempt) {
++    downloadFrom(url, destination, options, held, monitorThroughput) {
 +        const offset = held.bytes;
 +        const cancellationToken = options.cancellationToken;
 +        return new Promise((resolve, reject) => {
@@ -150,7 +192,7 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +                            callback(new Error(`checksum mismatch: expected ${options.sha2} but got ${sha2Header} (X-Checksum-Sha2 header)`));
 +                            return;
 +                        }
-+                        if (attempt < DOWNLOAD_STALL_RETRIES && (options.sha512 || options.sha2)) {
++                        if (monitorThroughput && (options.sha512 || options.sha2)) {
 +                            watchThroughput.add(response);
 +                        }
 +                        const start = resumed ? offset : 0;
@@ -198,7 +240,7 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
          });
      }
      createRequest(options, callback) {
-@@ -61,6 +205,51 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
+@@ -61,6 +247,58 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
          }
          return request;
      }
@@ -206,38 +248,45 @@ index 0ae9e1126e1dc136977914ef1bfd46709fc9db1b..e6fb0b8aafda6ae0797d3127b5aa661b
 +    // arms and a stalled request stays pending forever. Reset an idle timer on every chunk instead.
 +    addTimeOutHandler(request, callback, timeout) {
 +        let timer = null;
++        let throughputTimer = null;
 +        const clear = () => {
 +            if (timer != null) {
 +                clearTimeout(timer);
 +                timer = null;
 +            }
++            if (throughputTimer != null) {
++                clearInterval(throughputTimer);
++                throughputTimer = null;
++            }
 +        };
 +        const arm = () => {
-+            clear();
++            if (timer != null) {
++                clearTimeout(timer);
++            }
 +            timer = setTimeout(() => {
-+                timer = null;
++                clear();
 +                request.abort();
 +                callback(new Error("Request timed out"));
 +            }, timeout);
 +        };
 +        request.on("response", (response) => {
 +            arm();
-+            // fork: match the server updater's 3 MiB/min minimum. A trickle resets the idle timer.
-+            let windowStart = Date.now();
-+            let bytes = 0;
++            // fork: check throughput every 15s so a ~20 KB/s CDN route reconnects quickly.
++            let windowBytes = 0;
++            if (watchThroughput.has(response)) {
++                throughputTimer = setInterval(() => {
++                    if (windowBytes < THROUGHPUT_MIN_BYTES) {
++                        clear();
++                        callback(new Error("Download too slow"));
++                        request.abort();
++                        return;
++                    }
++                    windowBytes = 0;
++                }, THROUGHPUT_WINDOW_MS);
++            }
 +            response.on("data", chunk => {
 +                arm();
-+                if (!watchThroughput.has(response)) return;
-+                bytes += chunk.length;
-+                const now = Date.now();
-+                if (now - windowStart < 60000) return;
-+                if (bytes < 3 * 1024 * 1024) {
-+                    clear();
-+                    callback(new Error("Request timed out"));
-+                    request.abort();
-+                }
-+                windowStart = now;
-+                bytes = 0;
++                windowBytes += chunk.length;
 +            });
 +            response.on("end", clear);
 +            response.on("aborted", clear);
