@@ -416,4 +416,70 @@ describe("SecretsSettingsPanel", () => {
       .element(screen.getByText("nono 0.80.0 at /state/fork/bin/nono (installed by T3)"))
       .toBeInTheDocument();
   });
+
+  it("filters projects in real time inside the project grant menu", async () => {
+    setup();
+    const infra = { id: "infra", organizationId: "org", organizationName: "Acme", name: "Infra" };
+    state.server = {
+      ...state.server,
+      accounts: [
+        {
+          id: "default",
+          label: "Work",
+          status: "ready",
+          email: "adam@acme.com",
+          serverUrl: null,
+          loginCommand: null,
+          availableCollections: [infra],
+          selectedCollections: [infra],
+          items: [
+            {
+              itemId: "db",
+              name: "db secret",
+              kind: "login",
+              username: null,
+              collectionIds: ["infra"],
+              alias: "DB",
+              grant: [],
+            },
+          ],
+          lastSyncedAt: null,
+          keepUnlocked: false,
+        },
+      ],
+    };
+    state.queried = state.server;
+    const updates: Array<unknown> = [];
+    state.commands.set("update secret", async (input) => {
+      updates.push(input);
+      return AsyncResult.success(state.server);
+    });
+    await using screen = await render(<SecretsSettingsPanel environmentId={envId} />);
+
+    await userEvent.click(screen.getByRole("button", { name: /^Acme \/ Infra/ }));
+    await userEvent.click(screen.getByRole("button", { name: "Projects that can use db secret" }));
+
+    const filterInput = screen.getByLabelText("Filter projects");
+    await expect.element(filterInput).toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("menuitemcheckbox", { name: "Alpha" }))
+      .toBeInTheDocument();
+    await expect
+      .element(screen.getByRole("menuitemcheckbox", { name: "Beta" }))
+      .toBeInTheDocument();
+
+    await userEvent.fill(filterInput, "bet");
+    await expect
+      .element(screen.getByRole("menuitemcheckbox", { name: "Beta" }))
+      .toBeInTheDocument();
+    expect(screen.getByRole("menuitemcheckbox", { name: "Alpha" }).query()).toBeNull();
+
+    await userEvent.click(screen.getByRole("menuitemcheckbox", { name: "Beta" }));
+    await vi.waitFor(() =>
+      expect(updates).toEqual([{ accountId: "default", itemId: "db", grant: [projectB] }]),
+    );
+
+    await userEvent.fill(filterInput, "nonexistent");
+    await expect.element(screen.getByText("No projects match.")).toBeInTheDocument();
+  });
 });

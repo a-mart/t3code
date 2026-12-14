@@ -1,4 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork settings ship in English only */
+import { Menu as MenuPrimitive } from "@base-ui/react/menu";
 import {
   AuthSettingsWriteScope,
   forkSecretAccountDisplayName,
@@ -72,6 +73,7 @@ import {
   MenuGroupLabel,
   MenuItem,
   MenuPopup,
+  MenuSearchInput,
   MenuSeparator,
   MenuTrigger,
 } from "../../components/ui/menu";
@@ -1776,6 +1778,18 @@ function SelectionCheckbox({
   );
 }
 
+function filterProjects(
+  projects: ReadonlyArray<ProjectOption>,
+  needle: string,
+): ReadonlyArray<ProjectOption> {
+  if (needle.length === 0) return projects;
+  return projects.filter(
+    (project) =>
+      project.title.toLowerCase().includes(needle) ||
+      project.workspaceRoot.toLowerCase().includes(needle),
+  );
+}
+
 function BulkGrantMenu({
   count,
   projects,
@@ -1788,52 +1802,82 @@ function BulkGrantMenu({
   readonly onApply: (grantFor: (grant: ForkSecretItem["grant"]) => ForkSecretItem["grant"]) => void;
 }) {
   const [chosen, setChosen] = useState<ReadonlyArray<ProjectId>>([]);
+  const [filter, setFilter] = useState("");
+  const needle = filter.trim().toLowerCase();
+  const visibleProjects = filterProjects(projects, needle);
   return (
-    <Menu onOpenChange={(open) => (open ? null : setChosen([]))}>
-      <MenuTrigger render={<Button size="xs" variant="outline" disabled={pending} />}>
-        {pending ? <Spinner /> : <UsersIcon />}
-        Grant {count}
-      </MenuTrigger>
-      <MenuPopup align="end">
-        <MenuGroup>
-          <MenuGroupLabel>Add direct grants to projects</MenuGroupLabel>
-          {projects.length === 0 ? (
-            <MenuItem disabled>No projects on this environment</MenuItem>
-          ) : (
-            <TooltipProvider delay={0} closeDelay={0}>
-              {projects.map((project) => (
-                <InstantPathTooltip
-                  key={project.id}
-                  path={project.workspaceRoot}
-                  render={
-                    <MenuCheckboxItem
-                      checked={chosen.includes(project.id)}
-                      closeOnClick={false}
-                      onCheckedChange={(on) =>
-                        setChosen((current) =>
-                          on ? [...current, project.id] : current.filter((id) => id !== project.id),
-                        )
-                      }
-                    />
-                  }
-                >
-                  {project.title}
-                </InstantPathTooltip>
-              ))}
-            </TooltipProvider>
-          )}
-        </MenuGroup>
-        <MenuSeparator />
-        <MenuItem
-          disabled={chosen.length === 0}
-          onClick={() => onApply((grant) => addProjectsToGrant(grant, chosen))}
-        >
-          Add to {chosen.length === 1 ? "1 project" : `${chosen.length} projects`}
-        </MenuItem>
-        <MenuItem onClick={() => onApply(() => "all")}>Grant to all projects</MenuItem>
-        <MenuItem onClick={() => onApply(() => [])}>Clear direct project grants</MenuItem>
-      </MenuPopup>
-    </Menu>
+    <MenuPrimitive.FilterProvider filter={null}>
+      <Menu
+        onOpenChange={(open) => {
+          if (!open) {
+            setChosen([]);
+            setFilter("");
+          }
+        }}
+      >
+        <MenuTrigger render={<Button size="xs" variant="outline" disabled={pending} />}>
+          {pending ? <Spinner /> : <UsersIcon />}
+          Grant {count}
+        </MenuTrigger>
+        <MenuPopup align="end">
+          {projects.length > 0 ? (
+            <MenuSearchInput
+              autoFocus
+              render={<MenuPrimitive.Input />}
+              aria-label="Filter projects"
+              placeholder="Filter projects…"
+              value={filter}
+              onChange={(event) => setFilter(event.currentTarget.value)}
+            />
+          ) : null}
+          <MenuPrimitive.List>
+            <MenuGroup>
+              <MenuGroupLabel>Add direct grants to projects</MenuGroupLabel>
+              {projects.length === 0 ? (
+                <MenuItem disabled>No projects on this environment</MenuItem>
+              ) : visibleProjects.length === 0 ? (
+                <p className="px-2 py-1.5 text-sm text-muted-foreground">No projects match.</p>
+              ) : (
+                <div className="max-h-64 overflow-y-auto">
+                  <TooltipProvider delay={0} closeDelay={0}>
+                    {visibleProjects.map((project) => (
+                      <InstantPathTooltip
+                        key={project.id}
+                        path={project.workspaceRoot}
+                        render={
+                          <MenuCheckboxItem
+                            checked={chosen.includes(project.id)}
+                            closeOnClick={false}
+                            onCheckedChange={(on) =>
+                              setChosen((current) =>
+                                on
+                                  ? [...current, project.id]
+                                  : current.filter((id) => id !== project.id),
+                              )
+                            }
+                          />
+                        }
+                      >
+                        {project.title}
+                      </InstantPathTooltip>
+                    ))}
+                  </TooltipProvider>
+                </div>
+              )}
+            </MenuGroup>
+            <MenuSeparator />
+            <MenuItem
+              disabled={chosen.length === 0}
+              onClick={() => onApply((grant) => addProjectsToGrant(grant, chosen))}
+            >
+              Add to {chosen.length === 1 ? "1 project" : `${chosen.length} projects`}
+            </MenuItem>
+            <MenuItem onClick={() => onApply(() => "all")}>Grant to all projects</MenuItem>
+            <MenuItem onClick={() => onApply(() => [])}>Clear direct project grants</MenuItem>
+          </MenuPrimitive.List>
+        </MenuPopup>
+      </Menu>
+    </MenuPrimitive.FilterProvider>
   );
 }
 
@@ -1988,6 +2032,9 @@ function ProjectGrantMenu({
     allProjectIds: ReadonlyArray<ProjectId>,
   ) => void;
 }) {
+  const [filter, setFilter] = useState("");
+  const needle = filter.trim().toLowerCase();
+  const visibleProjects = filterProjects(projects, needle);
   const allProjectIds = projects.map((project) => project.id);
   const titleFor = (projectId: ProjectId) =>
     projects.find((project) => project.id === projectId)?.title ?? null;
@@ -1998,83 +2045,107 @@ function ProjectGrantMenu({
     inherited !== undefined && (inherited === "all" || inherited.includes(projectId));
 
   return (
-    <Menu>
-      <MenuTrigger
-        render={
-          <Button size="sm" variant={granted ? "outline" : "ghost-muted"} disabled={pending} />
-        }
-        aria-label={label}
-      >
-        {pending ? <Spinner /> : <UsersIcon />}
-        {summary}
-      </MenuTrigger>
-      <MenuPopup align="end">
-        <MenuGroup>
-          <MenuCheckboxItem
-            variant="switch"
-            checked={grant === "all" || inherited === "all"}
-            disabled={inherited === "all" && grant !== "all"}
-            closeOnClick={false}
-            onCheckedChange={(all) => onChange(all ? "all" : [])}
-          >
-            {inherited === "all"
-              ? grant === "all"
-                ? "All projects (direct + via collection)"
-                : "All projects (via collection)"
-              : "All projects"}
-          </MenuCheckboxItem>
-        </MenuGroup>
-        <MenuSeparator />
-        <MenuGroup>
-          <MenuGroupLabel>Projects</MenuGroupLabel>
-          {projects.length === 0 ? (
-            <MenuItem disabled>No projects on this environment</MenuItem>
-          ) : (
-            <TooltipProvider delay={0} closeDelay={0}>
-              {projects.map((project) => {
-                const viaCollection = isInheritedFor(project.id);
-                const directChecked = grant === "all" || grant.includes(project.id);
-                const itemLabel = viaCollection
-                  ? directChecked
-                    ? `${project.title} (direct + via collection)`
-                    : `${project.title} (via collection)`
-                  : project.title;
-                return (
-                  <InstantPathTooltip
-                    key={project.id}
-                    path={project.workspaceRoot}
-                    render={
-                      <MenuCheckboxItem
-                        checked={directChecked || viaCollection}
-                        disabled={viaCollection && !directChecked}
-                        closeOnClick={false}
-                        onCheckedChange={() => {
-                          if (onToggleProject !== undefined) {
-                            onToggleProject(project.id, !directChecked, allProjectIds);
-                          } else {
-                            onChange(toggleProjectGrant(grant, project.id, allProjectIds));
-                          }
-                        }}
-                      />
-                    }
+    <MenuPrimitive.FilterProvider filter={null}>
+      <Menu onOpenChange={(open) => (open ? undefined : setFilter(""))}>
+        <MenuTrigger
+          render={
+            <Button size="sm" variant={granted ? "outline" : "ghost-muted"} disabled={pending} />
+          }
+          aria-label={label}
+        >
+          {pending ? <Spinner /> : <UsersIcon />}
+          {summary}
+        </MenuTrigger>
+        <MenuPopup align="end">
+          {projects.length > 0 ? (
+            <MenuSearchInput
+              autoFocus
+              render={<MenuPrimitive.Input />}
+              aria-label="Filter projects"
+              placeholder="Filter projects…"
+              value={filter}
+              onChange={(event) => setFilter(event.currentTarget.value)}
+            />
+          ) : null}
+          <MenuPrimitive.List>
+            {needle.length === 0 ? (
+              <>
+                <MenuGroup>
+                  <MenuCheckboxItem
+                    variant="switch"
+                    checked={grant === "all" || inherited === "all"}
+                    disabled={inherited === "all" && grant !== "all"}
+                    closeOnClick={false}
+                    onCheckedChange={(all) => onChange(all ? "all" : [])}
                   >
-                    {itemLabel}
-                  </InstantPathTooltip>
-                );
-              })}
-            </TooltipProvider>
-          )}
-        </MenuGroup>
-        {removedCount > 0 && grant !== "all" ? (
-          <>
-            <MenuSeparator />
-            <MenuItem onClick={() => onChange(grant.filter((id) => allProjectIds.includes(id)))}>
-              Remove {removedCount} deleted {removedCount === 1 ? "project" : "projects"}
-            </MenuItem>
-          </>
-        ) : null}
-      </MenuPopup>
-    </Menu>
+                    {inherited === "all"
+                      ? grant === "all"
+                        ? "All projects (direct + via collection)"
+                        : "All projects (via collection)"
+                      : "All projects"}
+                  </MenuCheckboxItem>
+                </MenuGroup>
+                <MenuSeparator />
+              </>
+            ) : null}
+            <MenuGroup>
+              <MenuGroupLabel>Projects</MenuGroupLabel>
+              {projects.length === 0 ? (
+                <MenuItem disabled>No projects on this environment</MenuItem>
+              ) : visibleProjects.length === 0 ? (
+                <p className="px-2 py-1.5 text-sm text-muted-foreground">No projects match.</p>
+              ) : (
+                <div className="max-h-72 overflow-y-auto">
+                  <TooltipProvider delay={0} closeDelay={0}>
+                    {visibleProjects.map((project) => {
+                      const viaCollection = isInheritedFor(project.id);
+                      const directChecked = grant === "all" || grant.includes(project.id);
+                      const itemLabel = viaCollection
+                        ? directChecked
+                          ? `${project.title} (direct + via collection)`
+                          : `${project.title} (via collection)`
+                        : project.title;
+                      return (
+                        <InstantPathTooltip
+                          key={project.id}
+                          path={project.workspaceRoot}
+                          render={
+                            <MenuCheckboxItem
+                              checked={directChecked || viaCollection}
+                              disabled={viaCollection && !directChecked}
+                              closeOnClick={false}
+                              onCheckedChange={() => {
+                                if (onToggleProject !== undefined) {
+                                  onToggleProject(project.id, !directChecked, allProjectIds);
+                                } else {
+                                  onChange(toggleProjectGrant(grant, project.id, allProjectIds));
+                                }
+                              }}
+                            />
+                          }
+                        >
+                          {itemLabel}
+                        </InstantPathTooltip>
+                      );
+                    })}
+                  </TooltipProvider>
+                </div>
+              )}
+            </MenuGroup>
+            {needle.length === 0 && removedCount > 0 && grant !== "all" ? (
+              <>
+                <MenuSeparator />
+                <MenuItem
+                  onClick={() => onChange(grant.filter((id) => allProjectIds.includes(id)))}
+                >
+                  Remove {removedCount} deleted {removedCount === 1 ? "project" : "projects"}
+                </MenuItem>
+              </>
+            ) : null}
+          </MenuPrimitive.List>
+        </MenuPopup>
+      </Menu>
+    </MenuPrimitive.FilterProvider>
   );
 }
 
