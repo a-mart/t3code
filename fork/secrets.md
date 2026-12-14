@@ -61,8 +61,9 @@ Settings → Secrets acts on one host at a time. Pick the host in the scope menu
   enter directly in the **Save to Bitwarden** card or one a command creates (such as a generated
   password or a new API key). Every net-new save opens an approval card showing the item name,
   alias, type, optional username/command preview, and target Bitwarden account and collection (with
-  a selector to switch before saving). Once saved, it's granted to the project right away. A command
-  that fails saves nothing.
+  a selector to switch before saving). Once saved, it's granted to the project right away and T3
+  automatically refreshes that same Bitwarden account on your other linked and connected T3
+  machines where it is unlocked. A command that fails saves nothing.
 - A private key pasted into a secret request loses its line breaks, since the field is a single
   line. T3 restores them, both when it saves the key and when a command uses one already saved that
   way.

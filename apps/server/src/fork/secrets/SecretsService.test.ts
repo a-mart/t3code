@@ -1546,6 +1546,8 @@ describe("saving secrets", () => {
         saved: true,
         alias: "NEW_TOKEN",
         account: "agent@example.com",
+        accountEmail: "agent@example.com",
+        accountServerUrl: "https://vault.bitwarden.com",
         collection: "Acme / Infra",
         exitCode: null,
         timedOut: false,
@@ -2356,6 +2358,8 @@ describe("multi-account Bitwarden, collection grants, and save approval", () => 
           status: "saved",
           alias: "STRIPE_KEY",
           accountLabel: "Org B",
+          accountEmail: "adam@org-b.example.com",
+          accountServerUrl: "https://vault.bitwarden.com",
           collectionLabel: "Org B / Prod",
         });
         const outcome = yield* prepared.awaitOutcome;
@@ -2679,6 +2683,126 @@ describe("multi-account Bitwarden, collection grants, and save approval", () => 
           _tag: "SecureCommandError",
           reason: "item_unavailable",
         });
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live(
+    "syncMatchingAccount refreshes only matching unlocked accounts and deduplicates by eventId",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId: primaryId, dataDirectory: primaryDir } = yield* signIn();
+        yield* secrets.setCollections({
+          accountId: primaryId,
+          collectionIds: [INFRA_COLLECTION_ID],
+        });
+
+        const cli = yield* BitwardenCli.BitwardenCli;
+        const fileSystem = yield* FileSystem.FileSystem;
+
+        // Add a second account on a different Bitwarden server with the same email, and a third
+        // account with a different email on US cloud. Neither should match primary's US cloud email.
+        const euAdded = yield* secrets.addAccount({
+          label: "EU",
+          serverUrl: "https://vault.bitwarden.eu",
+        });
+        const euId = euAdded.accounts.find((a) => a.label === "EU")!.id;
+        const euDir = cli.dataDirectoryForAccount(euId);
+        const euVault = {
+          ...defaultVault(),
+          serverUrl: "https://vault.bitwarden.eu",
+        };
+        yield* fileSystem.makeDirectory(euDir, { recursive: true });
+        yield* writeFakeVault(euDir, euVault);
+        yield* signInFromTerminal(secrets, euId);
+        yield* secrets.unlock({ accountId: euId, password: euVault.password });
+        yield* secrets.setCollections({ accountId: euId, collectionIds: [INFRA_COLLECTION_ID] });
+
+        const { accountId: otherId } = yield* signInSecondAccount(secrets);
+        yield* secrets.setCollections({ accountId: otherId, collectionIds: [ORG_B_PROD_COL_ID] });
+
+        // Simulate a secret saved from another machine into primary's vault.
+        const newItemId = "9e0f1a2b-3c4d-4e5f-8a6b-7c8d9e0f1a2b";
+        const currentVault = yield* readFakeVault(primaryDir);
+        yield* writeFakeVault(primaryDir, {
+          ...currentVault,
+          items: [
+            ...currentVault.items,
+            {
+              id: newItemId,
+              type: 1 as const,
+              name: "Remote Saved Key",
+              login: { username: "ci", password: "remote-saved-password" },
+              collectionIds: [INFRA_COLLECTION_ID],
+            },
+          ],
+        });
+
+        // Case-insensitive email and explicit US cloud URL match primary.
+        const first = yield* secrets.syncMatchingAccount({
+          email: "AGENT@EXAMPLE.COM",
+          serverUrl: "https://vault.bitwarden.com/",
+          eventId: "turn-item:fork-secret-save:evt-1",
+        });
+        expect(first.syncedAccountIds).toEqual([primaryId]);
+
+        const afterFirst = yield* secrets.getState;
+        const primaryAfter = afterFirst.accounts.find((a) => a.id === primaryId)!;
+        expect(primaryAfter.items.some((item) => item.itemId === newItemId)).toBe(true);
+
+        // A duplicate notification with the same eventId is ignored (no second sync).
+        const secondItemId = "af011223-3c4d-4e5f-8a6b-7c8d9e0f1a2c";
+        const vault2 = yield* readFakeVault(primaryDir);
+        yield* writeFakeVault(primaryDir, {
+          ...vault2,
+          items: [
+            ...vault2.items,
+            {
+              id: secondItemId,
+              type: 1 as const,
+              name: "Second Remote Key",
+              login: { username: "ci", password: "second-remote-password" },
+              collectionIds: [INFRA_COLLECTION_ID],
+            },
+          ],
+        });
+        const duplicate = yield* secrets.syncMatchingAccount({
+          email: "agent@example.com",
+          serverUrl: null,
+          eventId: "turn-item:fork-secret-save:evt-1",
+        });
+        expect(duplicate.syncedAccountIds).toEqual([]);
+        const afterDuplicate = yield* secrets.getState;
+        expect(
+          afterDuplicate.accounts
+            .find((a) => a.id === primaryId)!
+            .items.some((item) => item.itemId === secondItemId),
+        ).toBe(false);
+
+        // A new eventId syncs normally and picks up the second item.
+        const fresh = yield* secrets.syncMatchingAccount({
+          email: "agent@example.com",
+          serverUrl: null,
+          eventId: "turn-item:fork-secret-save:evt-2",
+        });
+        expect(fresh.syncedAccountIds).toEqual([primaryId]);
+        const afterFresh = yield* secrets.getState;
+        expect(
+          afterFresh.accounts
+            .find((a) => a.id === primaryId)!
+            .items.some((item) => item.itemId === secondItemId),
+        ).toBe(true);
+
+        // Locked matching account is skipped cleanly.
+        yield* secrets.lock({ accountId: primaryId });
+        const whileLocked = yield* secrets.syncMatchingAccount({
+          email: "agent@example.com",
+          serverUrl: null,
+          eventId: "turn-item:fork-secret-save:evt-3",
+        });
+        expect(whileLocked.syncedAccountIds).toEqual([]);
       }).pipe(
         Effect.provide(layerReal),
         Effect.provideService(HostProcess.Environment, hostEnvironment),

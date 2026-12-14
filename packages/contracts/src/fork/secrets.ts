@@ -261,8 +261,22 @@ export const ForkSecretsAnswerSaveResult = Schema.Struct({
   alias: Schema.NullOr(Schema.String),
   accountLabel: Schema.NullOr(Schema.String),
   collectionLabel: Schema.NullOr(Schema.String),
+  accountEmail: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  accountServerUrl: Schema.optionalKey(Schema.NullOr(Schema.String)),
 });
 export type ForkSecretsAnswerSaveResult = typeof ForkSecretsAnswerSaveResult.Type;
+
+export const ForkSecretsSyncMatchingAccountInput = Schema.Struct({
+  email: Schema.String,
+  serverUrl: Schema.NullOr(Schema.String),
+  eventId: Schema.optionalKey(Schema.String),
+});
+export type ForkSecretsSyncMatchingAccountInput = typeof ForkSecretsSyncMatchingAccountInput.Type;
+
+export const ForkSecretsSyncMatchingAccountResult = Schema.Struct({
+  syncedAccountIds: Schema.Array(Schema.String),
+});
+export type ForkSecretsSyncMatchingAccountResult = typeof ForkSecretsSyncMatchingAccountResult.Type;
 
 const FORK_SECRETS_FAILURE_MESSAGES = {
   cli_missing: "The Bitwarden CLI (bw) isn't installed on this host.",

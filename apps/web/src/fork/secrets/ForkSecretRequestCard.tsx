@@ -46,6 +46,7 @@ import { useEnvironmentQuery } from "../../state/query";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { forkSecrets } from "./secretsAtoms";
 import { decodeSaveDestination, encodeSaveDestination } from "./secretsSettings.logic";
+import { syncBitwardenAccountAcrossConnectedEnvironments } from "./syncAcrossMachines";
 
 export { isForkSecretSaveTurnItemId };
 
@@ -256,7 +257,17 @@ function PendingForkSaveSecretForm(props: {
       inFlight.current = false;
       setSubmitting(false);
     });
-    if (result._tag === "Success") return;
+    if (result._tag === "Success") {
+      if (result.value.status === "saved") {
+        syncBitwardenAccountAcrossConnectedEnvironments({
+          sourceEnvironmentId: props.environmentId,
+          email: result.value.accountEmail ?? selectedOption?.accountEmail ?? null,
+          serverUrl: result.value.accountServerUrl ?? null,
+          eventId: item.id,
+        });
+      }
+      return;
+    }
     if (needsTypedValue) setSecretValue(typed);
     if (!isAtomCommandInterrupted(result)) {
       setError(answerFailureMessage(squashAtomCommandFailure(result)));

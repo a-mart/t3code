@@ -30,6 +30,8 @@ import {
   type ForkSecretsSetCollectionsInput,
   type ForkSecretsSetProjectSaveDestinationInput,
   type ForkSecretsState,
+  type ForkSecretsSyncMatchingAccountInput,
+  type ForkSecretsSyncMatchingAccountResult,
   type ForkSecretsUnlockInput,
   type ForkSecretsUpdateAccountInput,
   type ForkSecretsUpdateCollectionInput,
@@ -91,6 +93,7 @@ const DISPLAY_HEAD_CHARS = 4_000;
 const DISPLAY_TAIL_CHARS = 12_000;
 const MAX_ACCOUNT_LABEL_LENGTH = 80;
 const MAX_COMMAND_PREVIEW_CHARS = 1_000;
+const RECENT_SYNC_EVENT_LIMIT = 64;
 
 const persistedSessionName = (accountId: string) =>
   accountId === DEFAULT_ACCOUNT_ID
@@ -308,6 +311,8 @@ export interface SaveSecretResult {
   readonly saved: boolean;
   readonly alias: string | null;
   readonly account: string | null;
+  readonly accountEmail?: string | null;
+  readonly accountServerUrl?: string | null;
   readonly collection: string | null;
   /** From a command source: how it ended and its redacted stderr. */
   readonly exitCode: number | null;
@@ -371,6 +376,9 @@ export class SecretsService extends Context.Service<
     readonly sync: (
       input: ForkSecretsAccountIdInput,
     ) => Effect.Effect<ForkSecretsState, ForkSecretsError>;
+    readonly syncMatchingAccount: (
+      input: ForkSecretsSyncMatchingAccountInput,
+    ) => Effect.Effect<ForkSecretsSyncMatchingAccountResult, ForkSecretsError>;
     readonly setCollections: (
       input: ForkSecretsSetCollectionsInput,
     ) => Effect.Effect<ForkSecretsState, ForkSecretsError>;
@@ -547,6 +555,19 @@ const normalizeServerUrl = (value: string | null | undefined) => {
   } catch {
     return Effect.fail(failure("invalid_server_url"));
   }
+};
+
+const canonicalEmail = (value: string | null | undefined): string | null => {
+  const trimmed = value?.trim().toLowerCase() ?? "";
+  return trimmed.length === 0 ? null : trimmed;
+};
+
+const canonicalServerUrl = (value: string | null | undefined): string => {
+  const trimmed = value?.trim() ?? "";
+  if (trimmed === "") return DEFAULT_SERVER_URL;
+  const parsed = URL.parse(trimmed);
+  if (parsed === null) return trimmed.replace(/\/+$/, "").toLowerCase();
+  return `${parsed.origin.toLowerCase()}${parsed.pathname.replace(/\/+$/, "")}`;
 };
 
 const WITHHOLD_ALL: Redactor = {
@@ -813,6 +834,17 @@ const make = Effect.gen(function* () {
   });
   const executions = new Map<string, Execution>();
   const pendingSaves = new Map<TurnItemId, PendingSaveEntry>();
+  const recentSyncEvents = new Set<string>();
+  const claimSyncEvent = (eventId: string): boolean => {
+    if (recentSyncEvents.has(eventId)) return false;
+    recentSyncEvents.add(eventId);
+    while (recentSyncEvents.size > RECENT_SYNC_EVENT_LIMIT) {
+      const oldest = recentSyncEvents.values().next().value;
+      if (oldest === undefined) break;
+      recentSyncEvents.delete(oldest);
+    }
+    return true;
+  };
   const cancelPendingSave: SecretsService["Service"]["cancelPendingSave"] = Effect.fn(
     "SecretsService.cancelPendingSave",
   )(function* (turnItemId, outcome, options) {
@@ -1566,6 +1598,48 @@ const make = Effect.gen(function* () {
       );
     },
   );
+
+  const syncMatchingAccount: SecretsService["Service"]["syncMatchingAccount"] = Effect.fn(
+    "SecretsService.syncMatchingAccount",
+  )(function* (input) {
+    const targetEmail = canonicalEmail(input.email);
+    if (targetEmail === null) return { syncedAccountIds: [] };
+    const eventId = input.eventId?.trim();
+    if (eventId !== undefined && eventId.length > 0 && !claimSyncEvent(eventId)) {
+      return { syncedAccountIds: [] };
+    }
+    const targetServer = canonicalServerUrl(input.serverUrl);
+    const current = yield* SynchronizedRef.get(state);
+    const matchingAccountIds = current.file.accounts
+      .filter((record) => {
+        const runtime = runtimeOf(current, record.id);
+        if (runtime.session === null) return false;
+        const accountEmail = canonicalEmail(runtime.account?.email ?? record.account?.email);
+        if (accountEmail !== targetEmail) return false;
+        const accountServer = canonicalServerUrl(
+          runtime.account?.serverUrl ?? record.account?.serverUrl ?? record.serverUrl,
+        );
+        return accountServer === targetServer;
+      })
+      .map((record) => record.id);
+    if (matchingAccountIds.length === 0) return { syncedAccountIds: [] };
+    const syncedAccountIds: Array<string> = [];
+    for (const accountId of matchingAccountIds) {
+      const synced = yield* sync({ accountId }).pipe(
+        Effect.as(true),
+        Effect.catch((error) =>
+          error.reason === "locked" || error.reason === "unauthenticated"
+            ? Effect.succeed(false)
+            : Effect.logWarning("Could not sync Bitwarden account after remote save", {
+                accountId,
+                reason: error.reason,
+              }).pipe(Effect.as(false)),
+        ),
+      );
+      if (synced) syncedAccountIds.push(accountId);
+    }
+    return { syncedAccountIds };
+  });
 
   const setCollections: SecretsService["Service"]["setCollections"] = Effect.fn(
     "SecretsService.setCollections",
@@ -2332,10 +2406,17 @@ const make = Effect.gen(function* () {
               Effect.catch(() => Effect.logWarning("Could not record a saved secret on disk")),
             );
             const latestRuntime = runtimeOf(latest, target.account.id);
+            const resolvedAccount = latestAccount ?? target.account;
             return [
               {
                 alias,
-                account: accountDisplayName(latestAccount ?? target.account, latestRuntime),
+                account: accountDisplayName(resolvedAccount, latestRuntime),
+                accountEmail:
+                  latestRuntime.account?.email ?? resolvedAccount.account?.email ?? null,
+                accountServerUrl:
+                  latestRuntime.account?.serverUrl ??
+                  resolvedAccount.account?.serverUrl ??
+                  resolvedAccount.serverUrl,
                 collection: forkSecretCollectionLabel(target.collection),
               },
               { ...latest, file },
@@ -2437,6 +2518,8 @@ const make = Effect.gen(function* () {
       saved: true,
       alias: saved.alias,
       account: saved.account,
+      accountEmail: saved.accountEmail,
+      accountServerUrl: saved.accountServerUrl,
       collection: saved.collection,
       exitCode: generated?.exitCode ?? null,
       timedOut: false,
@@ -2753,6 +2836,8 @@ const make = Effect.gen(function* () {
               saved: true,
               alias: saved.alias,
               account: saved.account,
+              accountEmail: saved.accountEmail,
+              accountServerUrl: saved.accountServerUrl,
               collection: saved.collection,
               exitCode,
               timedOut: false,
@@ -2764,6 +2849,8 @@ const make = Effect.gen(function* () {
             alias: saved.alias,
             accountLabel: saved.account,
             collectionLabel: saved.collection,
+            accountEmail: saved.accountEmail,
+            accountServerUrl: saved.accountServerUrl,
           } satisfies ForkSecretsAnswerSaveResult;
         }).pipe(
           Effect.onError(() =>
@@ -2908,6 +2995,7 @@ const make = Effect.gen(function* () {
     lock,
     logout,
     sync,
+    syncMatchingAccount,
     setCollections,
     updateCollection,
     updateItem,

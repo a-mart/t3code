@@ -23,15 +23,24 @@ import {
   loadCaller,
 } from "../../../mcp/threadAccess.ts";
 import { threadWorkspaceRoot } from "../../../project/threadWorkspaceRoot.ts";
+import * as PeerLinks from "../../../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../../../peer/PeerMcpClient.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as SecretsService from "../SecretsService.ts";
-import { SECURE_BASH_DEFAULT_TIMEOUT_SECONDS, SecretsToolkit } from "./tools.ts";
+import {
+  FORK_SYNC_BITWARDEN_ACCOUNT_TOOL,
+  ForkSyncBitwardenAccountResult,
+  SECURE_BASH_DEFAULT_TIMEOUT_SECONDS,
+  SecretsToolkit,
+} from "./tools.ts";
 
 const FULL_ACCESS_REQUIRED =
   "secure_bash and save_secret use the user's secrets, so they need a thread in full-access runtime mode and default (not plan) interaction mode. Ask the user to switch the thread's mode.";
 const DEFAULT_SAVE_APPROVAL_TIMEOUT_MS = 10 * 60 * 1_000;
 const MAX_SAVE_APPROVAL_TIMEOUT_MS = 60 * 60 * 1_000;
 const SAVE_APPROVAL_POLL_INTERVAL_MS = 250;
+const PEER_SYNC_TIMEOUT = Duration.seconds(120);
+const PEER_SYNC_CONCURRENCY = 8;
 
 const failureCode = (
   reason: SecretsService.SecureCommandError["reason"],
@@ -207,346 +216,455 @@ const unsavedSaveNote = (status: "declined" | "cancelled" | "timed_out") => {
   }
 };
 
-export const layer = McpToolAccess.toLayer(SecretsToolkit, {
-  list_secrets: McpToolAccess.readsAsCaller(() =>
-    Effect.gen(function* () {
-      const { caller } = yield* callerThread;
-      const secrets = yield* secretsService;
-      return yield* secrets.listForProject(caller.projectId);
-    }),
-  ),
-  secure_bash: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const { projectId, sessionId, cwd, stillLive, authorize } = yield* callerExecution;
-      const secrets = yield* secretsService;
-      const consume = consumeRef(yield* SecretRequests.SecretRequests);
-      const refs = input.secretRefs ?? [];
-      return yield* secrets
-        .runSecureCommand({
-          projectId,
-          sessionId,
-          cwd,
-          aliases: input.secrets,
-          command: input.command,
-          timeout: Duration.seconds(input.timeoutSeconds ?? SECURE_BASH_DEFAULT_TIMEOUT_SECONDS),
-          authorize,
-          stillLive,
-          ...(refs.length === 0
-            ? {}
-            : {
-                oneOff: {
-                  names: refs.map((ref) => ref.name),
-                  // Refs are one-use and project-bound; the service consumes them only once admitted.
-                  consume: Effect.forEach(refs, ({ ref }) => consume(ref, projectId)),
-                },
-              }),
-        })
-        .pipe(
-          Effect.catchTags({ SecureCommandError: (error) => Effect.fail(toMcpFailure(error)) }),
-        );
-    }),
-  ),
-  save_secret: McpToolAccess.actsAsCaller((input) =>
-    Effect.gen(function* () {
-      const { context, caller, thread, projectId, sessionId, cwd, stillLive, authorize } =
-        yield* callerExecution;
-      if (input.secretRef !== undefined && input.command !== undefined) {
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message:
-            "Pass at most one of secretRef or command. Omit both to prompt the user for the value in the Bitwarden save card.",
-        });
-      }
-      const secrets = yield* secretsService;
-      const secretRequests = yield* SecretRequests.SecretRequests;
-      const consume = consumeRef(secretRequests);
+export const layer = McpToolAccess.toLayer(
+  SecretsToolkit,
+  Effect.gen(function* () {
+    const peerLinks = yield* Effect.serviceOption(PeerLinks.PeerLinks);
+    const peerMcpClient = yield* Effect.serviceOption(PeerMcpClient.PeerMcpClient);
 
-      const records = yield* context.threads
-        .getThreadRecords(caller.id, ["runs", "turnItems"], {
-          messageRoles: [],
-          turnItemTypes: ["secret_request"],
-        })
-        .pipe(
-          Effect.mapError(
-            () =>
-              // oxlint-disable-next-line t3code/require-error-cause -- MCP wire error; the message names the step that failed
-              new OrchestratorMcpFailure({
-                code: "orchestration_error",
-                message: "Could not load the active run for this thread.",
-              }),
-          ),
-        );
-      const run = ThreadManagementService.latestActiveRun(records);
-      if (
-        run === undefined ||
-        run.rootNodeId === null ||
-        run.providerInstanceId !== thread.providerInstanceId
-      ) {
-        return yield* new OrchestratorMcpFailure({
-          code: "parent_not_active",
-          message: "Saving a secret requires an active run owned by this MCP provider session.",
-        });
-      }
-      const runId = run.id;
-      const nodeId = run.rootNodeId;
-      const requestKey = yield* nextRequestKey(input.clientRequestId);
-      const digest = yield* saveCardDigest(caller.id, runId, requestKey);
-      const turnItemId = TurnItemId.make(`${FORK_SECRET_SAVE_TURN_ITEM_PREFIX}${digest}`);
-      if (records.turnItems.some((candidate) => candidate.id === turnItemId)) {
-        return yield* new OrchestratorMcpFailure({
-          code: "invalid_request",
-          message:
-            "A Bitwarden save request with this clientRequestId already exists. Omit clientRequestId or pass a new one.",
-        });
-      }
-
-      const saveStillLive = Effect.gen(function* () {
-        if (!(yield* stillLive)) return false;
-        const latest = yield* context.threads
-          .getThreadRecords(caller.id, ["runs"], { messageRoles: [], turnItemTypes: [] })
-          .pipe(Effect.option);
-        if (Option.isNone(latest)) return true;
-        const currentRun = latest.value.runs.find((candidate) => candidate.id === runId);
-        return (
-          currentRun !== undefined &&
-          !ThreadManagementService.isTerminalRunStatus(currentRun.status) &&
-          currentRun.rootNodeId === nodeId
-        );
-      });
-
-      const source: SecretsService.SaveSecretSource<OrchestratorMcpFailure> =
-        input.secretRef !== undefined
-          ? { _tag: "Ref", consume: consume(input.secretRef, projectId) }
-          : input.command !== undefined
-            ? {
-                _tag: "Command",
-                command: input.command,
-                aliases: input.secrets ?? [],
-                timeout: Duration.seconds(
-                  input.timeoutSeconds ?? SECURE_BASH_DEFAULT_TIMEOUT_SECONDS,
-                ),
-              }
-            : { _tag: "Input" };
-
-      const recordCard = (
-        label: string,
-        secretStatus: "pending" | "saved" | "declined" | "cancelled",
-        reasonText: string,
-      ) =>
-        context.threads
-          .dispatch({
-            type: "secret_request.record",
-            commandId: CommandId.make(`fork-secret-save:${digest}:${secretStatus}`),
-            threadId: caller.id,
-            runId,
-            nodeId,
-            turnItemId,
-            label,
-            reason: reasonText,
-            ...(input.url === undefined ? {} : { url: input.url }),
-            ...(input.placeholder === undefined ? {} : { placeholder: input.placeholder }),
-            secretStatus,
-          })
-          .pipe(
-            Effect.mapError(
-              () =>
-                // oxlint-disable-next-line t3code/require-error-cause -- MCP wire error; the message names the step that failed
-                new OrchestratorMcpFailure({
-                  code: "orchestration_error",
-                  message: "Could not record the Bitwarden save approval card.",
-                }),
+    const notifyLinkedPeersOfSave = Effect.fn("SecretsHandlers.notifyLinkedPeersOfSave")(
+      function* (input: {
+        readonly email: string | null | undefined;
+        readonly serverUrl: string | null | undefined;
+        readonly eventId: string;
+      }) {
+        if (
+          Option.isNone(peerLinks) ||
+          Option.isNone(peerMcpClient) ||
+          input.email === null ||
+          input.email === undefined ||
+          input.email.trim().length === 0
+        ) {
+          return;
+        }
+        const links = peerLinks.value;
+        const client = peerMcpClient.value;
+        const email = input.email;
+        const serverUrl = input.serverUrl ?? null;
+        yield* links.names.pipe(
+          Effect.flatMap((peers) =>
+            Effect.forEach(
+              peers,
+              (peer) =>
+                client
+                  .call({
+                    environmentId: peer.environmentId,
+                    tool: FORK_SYNC_BITWARDEN_ACCOUNT_TOOL,
+                    arguments: { email, serverUrl, eventId: input.eventId },
+                    limits: { runtimeMode: "full-access", interactionMode: "default" },
+                    success: ForkSyncBitwardenAccountResult,
+                  })
+                  .pipe(
+                    Effect.timeout(PEER_SYNC_TIMEOUT),
+                    Effect.catch((error) =>
+                      Effect.logDebug("Could not refresh Bitwarden account on linked peer", {
+                        environmentId: peer.environmentId,
+                        label: peer.label,
+                        error,
+                      }),
+                    ),
+                  ),
+              { concurrency: PEER_SYNC_CONCURRENCY, discard: true },
             ),
-          );
+          ),
+          Effect.catch((error) =>
+            Effect.logDebug("Could not list linked peers for Bitwarden refresh", { error }),
+          ),
+          Effect.forkDetach,
+          Effect.asVoid,
+        );
+      },
+    );
 
-      const outcomeOption = yield* Effect.acquireUseRelease(
+    return {
+      list_secrets: McpToolAccess.readsAsCaller(() =>
         Effect.gen(function* () {
-          const prepared = yield* secrets
-            .prepareSaveApproval({
-              turnItemId,
-              threadId: caller.id,
+          const { caller } = yield* callerThread;
+          const secrets = yield* secretsService;
+          return yield* secrets.listForProject(caller.projectId);
+        }),
+      ),
+      secure_bash: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const { projectId, sessionId, cwd, stillLive, authorize } = yield* callerExecution;
+          const secrets = yield* secretsService;
+          const consume = consumeRef(yield* SecretRequests.SecretRequests);
+          const refs = input.secretRefs ?? [];
+          return yield* secrets
+            .runSecureCommand({
               projectId,
               sessionId,
               cwd,
-              alias: input.alias,
-              name: input.name,
-              kind: input.type ?? "login",
-              username: input.username?.trim() || null,
-              reason: input.reason ?? null,
-              source,
+              aliases: input.secrets,
+              command: input.command,
+              timeout: Duration.seconds(
+                input.timeoutSeconds ?? SECURE_BASH_DEFAULT_TIMEOUT_SECONDS,
+              ),
               authorize,
-              stillLive: saveStillLive,
+              stillLive,
+              ...(refs.length === 0
+                ? {}
+                : {
+                    oneOff: {
+                      names: refs.map((ref) => ref.name),
+                      // Refs are one-use and project-bound; the service consumes them only once admitted.
+                      consume: Effect.forEach(refs, ({ ref }) => consume(ref, projectId)),
+                    },
+                  }),
             })
             .pipe(
               Effect.catchTags({ SecureCommandError: (error) => Effect.fail(toMcpFailure(error)) }),
             );
-          yield* recordCard(prepared.pending.name, "pending", prepared.fallbackReason).pipe(
-            Effect.tapError(() => secrets.cancelPendingSave(turnItemId, "cancelled")),
-          );
-          return prepared;
         }),
-        (prepared) =>
-          Effect.gen(function* () {
-            const watchCard = Effect.gen(function* () {
-              while (true) {
-                yield* Effect.sleep(Duration.millis(SAVE_APPROVAL_POLL_INTERVAL_MS));
-                const latest = yield* context.threads
-                  .getThreadRecords(caller.id, ["runs", "turnItems"], {
-                    turnItemTypes: ["secret_request"],
-                    messageRoles: [],
-                  })
-                  .pipe(Effect.option);
-                if (Option.isNone(latest)) continue;
-                const item = latest.value.turnItems.find(
-                  (candidate) => candidate.id === turnItemId,
+      ),
+      save_secret: McpToolAccess.actsAsCaller((input) =>
+        Effect.gen(function* () {
+          const { context, caller, thread, projectId, sessionId, cwd, stillLive, authorize } =
+            yield* callerExecution;
+          if (input.secretRef !== undefined && input.command !== undefined) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "Pass at most one of secretRef or command. Omit both to prompt the user for the value in the Bitwarden save card.",
+            });
+          }
+          const secrets = yield* secretsService;
+          const secretRequests = yield* SecretRequests.SecretRequests;
+          const consume = consumeRef(secretRequests);
+
+          const records = yield* context.threads
+            .getThreadRecords(caller.id, ["runs", "turnItems"], {
+              messageRoles: [],
+              turnItemTypes: ["secret_request"],
+            })
+            .pipe(
+              Effect.mapError(
+                () =>
+                  // oxlint-disable-next-line t3code/require-error-cause -- MCP wire error; the message names the step that failed
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: "Could not load the active run for this thread.",
+                  }),
+              ),
+            );
+          const run = ThreadManagementService.latestActiveRun(records);
+          if (
+            run === undefined ||
+            run.rootNodeId === null ||
+            run.providerInstanceId !== thread.providerInstanceId
+          ) {
+            return yield* new OrchestratorMcpFailure({
+              code: "parent_not_active",
+              message: "Saving a secret requires an active run owned by this MCP provider session.",
+            });
+          }
+          const runId = run.id;
+          const nodeId = run.rootNodeId;
+          const requestKey = yield* nextRequestKey(input.clientRequestId);
+          const digest = yield* saveCardDigest(caller.id, runId, requestKey);
+          const turnItemId = TurnItemId.make(`${FORK_SECRET_SAVE_TURN_ITEM_PREFIX}${digest}`);
+          if (records.turnItems.some((candidate) => candidate.id === turnItemId)) {
+            return yield* new OrchestratorMcpFailure({
+              code: "invalid_request",
+              message:
+                "A Bitwarden save request with this clientRequestId already exists. Omit clientRequestId or pass a new one.",
+            });
+          }
+
+          const saveStillLive = Effect.gen(function* () {
+            if (!(yield* stillLive)) return false;
+            const latest = yield* context.threads
+              .getThreadRecords(caller.id, ["runs"], { messageRoles: [], turnItemTypes: [] })
+              .pipe(Effect.option);
+            if (Option.isNone(latest)) return true;
+            const currentRun = latest.value.runs.find((candidate) => candidate.id === runId);
+            return (
+              currentRun !== undefined &&
+              !ThreadManagementService.isTerminalRunStatus(currentRun.status) &&
+              currentRun.rootNodeId === nodeId
+            );
+          });
+
+          const source: SecretsService.SaveSecretSource<OrchestratorMcpFailure> =
+            input.secretRef !== undefined
+              ? { _tag: "Ref", consume: consume(input.secretRef, projectId) }
+              : input.command !== undefined
+                ? {
+                    _tag: "Command",
+                    command: input.command,
+                    aliases: input.secrets ?? [],
+                    timeout: Duration.seconds(
+                      input.timeoutSeconds ?? SECURE_BASH_DEFAULT_TIMEOUT_SECONDS,
+                    ),
+                  }
+                : { _tag: "Input" };
+
+          const recordCard = (
+            label: string,
+            secretStatus: "pending" | "saved" | "declined" | "cancelled",
+            reasonText: string,
+          ) =>
+            context.threads
+              .dispatch({
+                type: "secret_request.record",
+                commandId: CommandId.make(`fork-secret-save:${digest}:${secretStatus}`),
+                threadId: caller.id,
+                runId,
+                nodeId,
+                turnItemId,
+                label,
+                reason: reasonText,
+                ...(input.url === undefined ? {} : { url: input.url }),
+                ...(input.placeholder === undefined ? {} : { placeholder: input.placeholder }),
+                secretStatus,
+              })
+              .pipe(
+                Effect.mapError(
+                  () =>
+                    // oxlint-disable-next-line t3code/require-error-cause -- MCP wire error; the message names the step that failed
+                    new OrchestratorMcpFailure({
+                      code: "orchestration_error",
+                      message: "Could not record the Bitwarden save approval card.",
+                    }),
+                ),
+              );
+
+          const outcomeOption = yield* Effect.acquireUseRelease(
+            Effect.gen(function* () {
+              const prepared = yield* secrets
+                .prepareSaveApproval({
+                  turnItemId,
+                  threadId: caller.id,
+                  projectId,
+                  sessionId,
+                  cwd,
+                  alias: input.alias,
+                  name: input.name,
+                  kind: input.type ?? "login",
+                  username: input.username?.trim() || null,
+                  reason: input.reason ?? null,
+                  source,
+                  authorize,
+                  stillLive: saveStillLive,
+                })
+                .pipe(
+                  Effect.catchTags({
+                    SecureCommandError: (error) => Effect.fail(toMcpFailure(error)),
+                  }),
                 );
-                if (item?.type === "secret_request" && item.secretStatus !== "pending") {
-                  const direct = yield* prepared.awaitOutcome.pipe(
-                    Effect.timeoutOption(Duration.millis(50)),
-                  );
-                  if (Option.isSome(direct)) return direct.value;
-                  if (item.secretStatus === "declined") {
-                    yield* secrets.cancelPendingSave(turnItemId, "declined");
-                    return yield* prepared.awaitOutcome;
+              yield* recordCard(prepared.pending.name, "pending", prepared.fallbackReason).pipe(
+                Effect.tapError(() => secrets.cancelPendingSave(turnItemId, "cancelled")),
+              );
+              return prepared;
+            }),
+            (prepared) =>
+              Effect.gen(function* () {
+                const watchCard = Effect.gen(function* () {
+                  while (true) {
+                    yield* Effect.sleep(Duration.millis(SAVE_APPROVAL_POLL_INTERVAL_MS));
+                    const latest = yield* context.threads
+                      .getThreadRecords(caller.id, ["runs", "turnItems"], {
+                        turnItemTypes: ["secret_request"],
+                        messageRoles: [],
+                      })
+                      .pipe(Effect.option);
+                    if (Option.isNone(latest)) continue;
+                    const item = latest.value.turnItems.find(
+                      (candidate) => candidate.id === turnItemId,
+                    );
+                    if (item?.type === "secret_request" && item.secretStatus !== "pending") {
+                      const direct = yield* prepared.awaitOutcome.pipe(
+                        Effect.timeoutOption(Duration.millis(50)),
+                      );
+                      if (Option.isSome(direct)) return direct.value;
+                      if (item.secretStatus === "declined") {
+                        yield* secrets.cancelPendingSave(turnItemId, "declined");
+                        return yield* prepared.awaitOutcome;
+                      }
+                      if (item.secretStatus === "cancelled") {
+                        yield* secrets.cancelPendingSave(turnItemId, "cancelled");
+                        return yield* prepared.awaitOutcome;
+                      }
+                    }
+                    const currentRun = latest.value.runs.find(
+                      (candidate) => candidate.id === runId,
+                    );
+                    if (
+                      currentRun === undefined ||
+                      ThreadManagementService.isTerminalRunStatus(currentRun.status) ||
+                      currentRun.rootNodeId !== nodeId
+                    ) {
+                      const cancelled = yield* secrets.cancelPendingSave(turnItemId, "cancelled");
+                      if (cancelled) {
+                        yield* recordCard(
+                          prepared.pending.name,
+                          "cancelled",
+                          prepared.fallbackReason,
+                        ).pipe(Effect.ignore);
+                      }
+                      return yield* prepared.awaitOutcome;
+                    }
                   }
-                  if (item.secretStatus === "cancelled") {
-                    yield* secrets.cancelPendingSave(turnItemId, "cancelled");
-                    return yield* prepared.awaitOutcome;
-                  }
-                }
-                const currentRun = latest.value.runs.find((candidate) => candidate.id === runId);
-                if (
-                  currentRun === undefined ||
-                  ThreadManagementService.isTerminalRunStatus(currentRun.status) ||
-                  currentRun.rootNodeId !== nodeId
-                ) {
-                  const cancelled = yield* secrets.cancelPendingSave(turnItemId, "cancelled");
-                  if (cancelled) {
+                });
+
+                const raced = yield* Effect.raceFirst(prepared.awaitOutcome, watchCard).pipe(
+                  Effect.timeoutOption(
+                    Duration.millis(
+                      Math.min(
+                        input.timeoutMs ?? DEFAULT_SAVE_APPROVAL_TIMEOUT_MS,
+                        MAX_SAVE_APPROVAL_TIMEOUT_MS,
+                      ),
+                    ),
+                  ),
+                );
+                if (Option.isSome(raced)) {
+                  const outcome = raced.value;
+                  if (
+                    outcome._tag === "Cancelled" ||
+                    (outcome._tag === "Saved" && !outcome.result.saved)
+                  ) {
                     yield* recordCard(
                       prepared.pending.name,
                       "cancelled",
                       prepared.fallbackReason,
                     ).pipe(Effect.ignore);
                   }
-                  return yield* prepared.awaitOutcome;
+                  return Option.some(outcome);
                 }
-              }
-            });
+                // Only time out if the user has not already started an in-flight Bitwarden save.
+                const cancelled = yield* secrets.cancelPendingSave(turnItemId, "cancelled", {
+                  onlyIfPending: true,
+                });
+                if (cancelled) {
+                  yield* recordCard(
+                    prepared.pending.name,
+                    "cancelled",
+                    prepared.fallbackReason,
+                  ).pipe(Effect.ignore);
+                  return Option.none<SecretsService.PendingSaveOutcome>();
+                }
+                const settled = yield* prepared.awaitOutcome;
+                if (
+                  settled._tag === "Cancelled" ||
+                  (settled._tag === "Saved" && !settled.result.saved)
+                ) {
+                  yield* recordCard(
+                    prepared.pending.name,
+                    "cancelled",
+                    prepared.fallbackReason,
+                  ).pipe(Effect.ignore);
+                }
+                return Option.some(settled);
+              }),
+            (prepared, exit) =>
+              Exit.isSuccess(exit)
+                ? Effect.void
+                : secrets
+                    .cancelPendingSave(turnItemId, "cancelled")
+                    .pipe(
+                      Effect.flatMap((cancelled) =>
+                        cancelled
+                          ? recordCard(
+                              prepared.pending.name,
+                              "cancelled",
+                              prepared.fallbackReason,
+                            ).pipe(Effect.ignore)
+                          : Effect.void,
+                      ),
+                    ),
+          );
 
-            const raced = yield* Effect.raceFirst(prepared.awaitOutcome, watchCard).pipe(
-              Effect.timeoutOption(
-                Duration.millis(
-                  Math.min(
-                    input.timeoutMs ?? DEFAULT_SAVE_APPROVAL_TIMEOUT_MS,
-                    MAX_SAVE_APPROVAL_TIMEOUT_MS,
-                  ),
-                ),
+          if (Option.isNone(outcomeOption)) {
+            return {
+              saved: false,
+              status: "timed_out" as const,
+              alias: null,
+              account: null,
+              collection: null,
+              exitCode: null,
+              timedOut: false,
+              stderr: "",
+              note: unsavedSaveNote("timed_out"),
+            };
+          }
+
+          const outcome = outcomeOption.value;
+          if (outcome._tag === "Declined") {
+            return {
+              saved: false,
+              status: "declined" as const,
+              alias: null,
+              account: null,
+              collection: null,
+              exitCode: null,
+              timedOut: false,
+              stderr: "",
+              note: unsavedSaveNote("declined"),
+            };
+          }
+          if (outcome._tag === "Cancelled") {
+            return {
+              saved: false,
+              status: "cancelled" as const,
+              alias: null,
+              account: null,
+              collection: null,
+              exitCode: null,
+              timedOut: false,
+              stderr: "",
+              note: unsavedSaveNote("cancelled"),
+            };
+          }
+
+          const { result } = outcome;
+          if (result.saved) {
+            yield* notifyLinkedPeersOfSave({
+              email: result.accountEmail,
+              serverUrl: result.accountServerUrl,
+              eventId: turnItemId,
+            });
+          }
+          return {
+            saved: result.saved,
+            status: result.saved ? ("saved" as const) : ("failed" as const),
+            alias: result.alias,
+            account: result.account,
+            collection: result.collection,
+            exitCode: result.exitCode,
+            timedOut: result.timedOut,
+            stderr: result.stderr,
+            note: null,
+          };
+        }),
+      ),
+      [FORK_SYNC_BITWARDEN_ACCOUNT_TOOL]: McpToolAccess.reads((input) =>
+        Effect.gen(function* () {
+          const scope = yield* McpInvocationContext.McpInvocationContext;
+          if (scope.client?.linked !== true) {
+            return yield* new OrchestratorMcpFailure({
+              code: "capability_denied",
+              message: "Only a linked T3 Code environment can trigger a Bitwarden refresh.",
+            });
+          }
+          const secrets = yield* secretsService;
+          const synced = yield* secrets
+            .syncMatchingAccount({
+              email: input.email,
+              serverUrl: input.serverUrl,
+              ...(input.eventId === undefined ? {} : { eventId: input.eventId }),
+            })
+            .pipe(
+              Effect.mapError(
+                (error) =>
+                  new OrchestratorMcpFailure({
+                    code: "orchestration_error",
+                    message: error.message,
+                  }),
               ),
             );
-            if (Option.isSome(raced)) {
-              const outcome = raced.value;
-              if (
-                outcome._tag === "Cancelled" ||
-                (outcome._tag === "Saved" && !outcome.result.saved)
-              ) {
-                yield* recordCard(prepared.pending.name, "cancelled", prepared.fallbackReason).pipe(
-                  Effect.ignore,
-                );
-              }
-              return Option.some(outcome);
-            }
-            // Only time out if the user has not already started an in-flight Bitwarden save.
-            const cancelled = yield* secrets.cancelPendingSave(turnItemId, "cancelled", {
-              onlyIfPending: true,
-            });
-            if (cancelled) {
-              yield* recordCard(prepared.pending.name, "cancelled", prepared.fallbackReason).pipe(
-                Effect.ignore,
-              );
-              return Option.none<SecretsService.PendingSaveOutcome>();
-            }
-            const settled = yield* prepared.awaitOutcome;
-            if (
-              settled._tag === "Cancelled" ||
-              (settled._tag === "Saved" && !settled.result.saved)
-            ) {
-              yield* recordCard(prepared.pending.name, "cancelled", prepared.fallbackReason).pipe(
-                Effect.ignore,
-              );
-            }
-            return Option.some(settled);
-          }),
-        (prepared, exit) =>
-          Exit.isSuccess(exit)
-            ? Effect.void
-            : secrets
-                .cancelPendingSave(turnItemId, "cancelled")
-                .pipe(
-                  Effect.flatMap((cancelled) =>
-                    cancelled
-                      ? recordCard(
-                          prepared.pending.name,
-                          "cancelled",
-                          prepared.fallbackReason,
-                        ).pipe(Effect.ignore)
-                      : Effect.void,
-                  ),
-                ),
-      );
-
-      if (Option.isNone(outcomeOption)) {
-        return {
-          saved: false,
-          status: "timed_out" as const,
-          alias: null,
-          account: null,
-          collection: null,
-          exitCode: null,
-          timedOut: false,
-          stderr: "",
-          note: unsavedSaveNote("timed_out"),
-        };
-      }
-
-      const outcome = outcomeOption.value;
-      if (outcome._tag === "Declined") {
-        return {
-          saved: false,
-          status: "declined" as const,
-          alias: null,
-          account: null,
-          collection: null,
-          exitCode: null,
-          timedOut: false,
-          stderr: "",
-          note: unsavedSaveNote("declined"),
-        };
-      }
-      if (outcome._tag === "Cancelled") {
-        return {
-          saved: false,
-          status: "cancelled" as const,
-          alias: null,
-          account: null,
-          collection: null,
-          exitCode: null,
-          timedOut: false,
-          stderr: "",
-          note: unsavedSaveNote("cancelled"),
-        };
-      }
-
-      const { result } = outcome;
-      return {
-        saved: result.saved,
-        status: result.saved ? ("saved" as const) : ("failed" as const),
-        alias: result.alias,
-        account: result.account,
-        collection: result.collection,
-        exitCode: result.exitCode,
-        timedOut: result.timedOut,
-        stderr: result.stderr,
-        note: null,
-      };
-    }),
-  ),
-});
+          return { synced: synced.syncedAccountIds.length > 0 };
+        }),
+      ),
+    };
+  }),
+);

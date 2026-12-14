@@ -14,6 +14,7 @@ import {
   type ForkSecretsGetPendingSaveInput,
   type ForkSecretsSetCollectionsInput,
   type ForkSecretsSetProjectSaveDestinationInput,
+  type ForkSecretsSyncMatchingAccountInput,
   type ForkSecretsUnlockInput,
   type ForkSecretsUpdateAccountInput,
   type ForkSecretsUpdateCollectionInput,
@@ -211,6 +212,8 @@ export const handlers = Effect.gen(function* () {
       secrets((s) => s.logout(input)),
     [FORK_WS_METHODS.secretsSync]: (input: ForkSecretsAccountIdInput) =>
       secrets((s) => s.sync(input)),
+    [FORK_WS_METHODS.secretsSyncMatchingAccount]: (input: ForkSecretsSyncMatchingAccountInput) =>
+      secrets((s) => s.syncMatchingAccount(input)),
     [FORK_WS_METHODS.secretsSetCollections]: (input: ForkSecretsSetCollectionsInput) =>
       secrets((s) => s.setCollections(input)),
     [FORK_WS_METHODS.secretsUpdateCollection]: (input: ForkSecretsUpdateCollectionInput) =>

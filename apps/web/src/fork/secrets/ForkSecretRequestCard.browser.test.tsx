@@ -20,6 +20,18 @@ type Command = (input: unknown) => Promise<AsyncResult.AsyncResult<unknown, unkn
 const state = vi.hoisted(() => ({
   pendingSave: null as ForkSecretPendingSave | null,
   commands: new Map<string, Command>(),
+  syncedAcrossMachines: [] as Array<{
+    readonly sourceEnvironmentId: EnvironmentId;
+    readonly email: string | null | undefined;
+    readonly serverUrl: string | null | undefined;
+    readonly eventId: string;
+  }>,
+}));
+
+vi.mock(import("./syncAcrossMachines"), () => ({
+  syncBitwardenAccountAcrossConnectedEnvironments: (input) => {
+    state.syncedAcrossMachines.push(input);
+  },
 }));
 
 vi.mock(import("~/state/session"), async (original) => ({
@@ -97,6 +109,7 @@ describe("SecretRequestCard (one-time vs Bitwarden save)", () => {
 
   it("shows Bitwarden item metadata, target account & collection picker, and submits chosen destination", async () => {
     state.commands.clear();
+    state.syncedAcrossMachines.length = 0;
     const saveItemId = TurnItemId.make(`${FORK_SECRET_SAVE_TURN_ITEM_PREFIX}thread:1`);
     state.pendingSave = {
       turnItemId: saveItemId,
@@ -140,6 +153,8 @@ describe("SecretRequestCard (one-time vs Bitwarden save)", () => {
         alias: "STRIPE_API_KEY",
         accountLabel: "Work B",
         collectionLabel: "Org B / Shared",
+        accountEmail: "adam@orgb.com",
+        accountServerUrl: "https://vault.bitwarden.eu",
       });
     });
 
@@ -184,6 +199,14 @@ describe("SecretRequestCard (one-time vs Bitwarden save)", () => {
         },
       ]),
     );
+    expect(state.syncedAcrossMachines).toEqual([
+      {
+        sourceEnvironmentId: envId,
+        email: "adam@orgb.com",
+        serverUrl: "https://vault.bitwarden.eu",
+        eventId: saveItemId,
+      },
+    ]);
   });
 
   it("shows command preview approval without a password box for command-generated secrets", async () => {

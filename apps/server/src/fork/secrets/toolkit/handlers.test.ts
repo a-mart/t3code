@@ -23,11 +23,13 @@ import * as McpInvocationContext from "../../../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../../../mcp/McpToolAccess.ts";
 import { liveThreadShell } from "../../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
+import * as PeerLinks from "../../../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../../../peer/PeerMcpClient.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as SecretRequests from "../../../secrets/SecretRequests.ts";
 import * as SecretsService from "../SecretsService.ts";
 import * as SecretsHandlers from "./handlers.ts";
-import { SecretsToolkit } from "./tools.ts";
+import { FORK_SYNC_BITWARDEN_ACCOUNT_TOOL, SecretsToolkit } from "./tools.ts";
 
 const environmentId = EnvironmentId.make("environment:secrets");
 const threadId = ThreadId.make("thread:secrets");
@@ -35,7 +37,10 @@ const projectId = ProjectId.make("project:mcp-test");
 const runId = RunId.make("run:secrets");
 const rootNodeId = NodeId.make("node:secrets");
 
-const invocation = (thread: boolean): McpInvocationContext.McpInvocationScope => ({
+const invocation = (
+  thread: boolean,
+  options?: { readonly linked?: boolean },
+): McpInvocationContext.McpInvocationScope => ({
   environmentId,
   requestNamespace: "provider:secrets",
   thread: thread
@@ -45,7 +50,14 @@ const invocation = (thread: boolean): McpInvocationContext.McpInvocationScope =>
         providerInstanceId: ProviderInstanceId.make("codex"),
       }
     : undefined,
-  client: thread ? undefined : { sessionId: "client", label: "Client", access: "full-access" },
+  client: thread
+    ? undefined
+    : {
+        sessionId: "client",
+        label: "Client",
+        access: "full-access",
+        ...(options?.linked ? { linked: true } : {}),
+      },
   capabilities: new Set(["orchestration" as const]),
   issuedAt: 0,
 });
@@ -59,11 +71,18 @@ interface Recorded {
 const runTool = (input: {
   readonly shell: OrchestrationV2ThreadShell;
   readonly thread?: boolean;
-  readonly tool: "secure_bash" | "list_secrets" | "save_secret";
+  readonly linked?: boolean;
+  readonly tool:
+    | "secure_bash"
+    | "list_secrets"
+    | "save_secret"
+    | typeof FORK_SYNC_BITWARDEN_ACCOUNT_TOOL;
   readonly params?: unknown;
   readonly service?: (
     shell: Ref.Ref<OrchestrationV2ThreadShell>,
   ) => Partial<SecretsService.SecretsService["Service"]>;
+  readonly peerLinks?: Partial<PeerLinks.PeerLinks["Service"]>;
+  readonly peerMcpClient?: Partial<PeerMcpClient.PeerMcpClient["Service"]>;
   readonly onRun?: (recorded: Recorded) => void;
   readonly onConsume?: (consumed: { readonly ref: string; readonly projectId: ProjectId }) => void;
   readonly onDispatch?: (command: OrchestrationV2ServerCommand) => void;
@@ -75,8 +94,19 @@ const runTool = (input: {
     const turnItems = yield* Ref.make<ReadonlyArray<OrchestrationV2TurnItem>>(
       input.initialTurnItems ?? [],
     );
+    const peerLinksLayer = input.peerLinks
+      ? Layer.mock(PeerLinks.PeerLinks)(input.peerLinks)
+      : Layer.empty;
+    const peerMcpLayer = input.peerMcpClient
+      ? Layer.mock(PeerMcpClient.PeerMcpClient)(input.peerMcpClient)
+      : Layer.empty;
     const dependencies = Layer.mergeAll(
-      Layer.succeed(McpInvocationContext.McpInvocationContext, invocation(input.thread ?? true)),
+      Layer.succeed(
+        McpInvocationContext.McpInvocationContext,
+        invocation(input.thread ?? true, input.linked ? { linked: true } : undefined),
+      ),
+      peerLinksLayer,
+      peerMcpLayer,
       Layer.mock(ThreadManagement.ThreadManagementService)({
         getThreadShell: () => Ref.get(shell),
         getThreadRecords: () =>
@@ -204,6 +234,8 @@ const runTool = (input: {
                   saved: true,
                   alias: save.alias,
                   account: "Work",
+                  accountEmail: "work@acme.test",
+                  accountServerUrl: null,
                   collection: "Acme / Infra",
                   exitCode: null,
                   timedOut: false,
@@ -566,6 +598,106 @@ describe("save_secret", () => {
       });
       expect(result).toMatchObject({ code: "orchestration_error" });
       expect(cancelled).toHaveLength(1);
+    }),
+  );
+
+  it.effect("triggers a Bitwarden refresh on linked peers after saving a secret", () =>
+    Effect.gen(function* () {
+      const peerA = EnvironmentId.make("environment:peer-a");
+      const peerB = EnvironmentId.make("environment:peer-b");
+      const peerACalled = yield* Deferred.make<Record<string, unknown>>();
+      const peerBCalled = yield* Deferred.make<Record<string, unknown>>();
+      const { result } = yield* runTool({
+        shell: liveThreadShell(threadId),
+        tool: "save_secret",
+        params: { alias: "PEER_SYNC_KEY", name: "Peer sync key" },
+        peerLinks: {
+          names: Effect.succeed([
+            { environmentId: peerA, label: "Peer A" },
+            { environmentId: peerB, label: "Peer B" },
+          ]),
+        },
+        peerMcpClient: {
+          call: (callInput) =>
+            Effect.gen(function* () {
+              if (callInput.environmentId === peerA) {
+                yield* Deferred.succeed(peerACalled, callInput.arguments);
+                return { synced: true } as never;
+              }
+              yield* Deferred.succeed(peerBCalled, callInput.arguments);
+              return yield* new OrchestratorMcpFailure({
+                code: "orchestration_error",
+                message: "Peer B offline",
+              });
+            }),
+        },
+      });
+      expect(result).toMatchObject({ saved: true, status: "saved", alias: "PEER_SYNC_KEY" });
+      const [argsA, argsB] = yield* Effect.all([
+        Deferred.await(peerACalled),
+        Deferred.await(peerBCalled),
+      ]);
+      expect(argsA).toMatchObject({
+        email: "work@acme.test",
+        serverUrl: null,
+      });
+      expect(String(argsA.eventId)).toContain("turn-item:fork-secret-save:");
+      expect(argsB).toEqual(argsA);
+    }),
+  );
+});
+
+describe(FORK_SYNC_BITWARDEN_ACCOUNT_TOOL, () => {
+  it.effect("syncs the matching account for linked peer callers", () =>
+    Effect.gen(function* () {
+      const received: Array<unknown> = [];
+      const { result } = yield* runTool({
+        shell: liveThreadShell(threadId),
+        thread: false,
+        linked: true,
+        tool: FORK_SYNC_BITWARDEN_ACCOUNT_TOOL,
+        params: {
+          email: "work@acme.test",
+          serverUrl: null,
+          eventId: "turn-item:fork-secret-save:peer-1",
+        },
+        service: () => ({
+          syncMatchingAccount: (input) =>
+            Effect.sync(() => {
+              received.push(input);
+              return { syncedAccountIds: ["default"] };
+            }),
+        }),
+      });
+      expect(result).toEqual({ synced: true });
+      expect(received).toEqual([
+        {
+          email: "work@acme.test",
+          serverUrl: null,
+          eventId: "turn-item:fork-secret-save:peer-1",
+        },
+      ]);
+    }),
+  );
+
+  it.effect("refuses non-linked callers", () =>
+    Effect.gen(function* () {
+      const { result: fromThread } = yield* runTool({
+        shell: liveThreadShell(threadId),
+        thread: true,
+        tool: FORK_SYNC_BITWARDEN_ACCOUNT_TOOL,
+        params: { email: "work@acme.test", serverUrl: null },
+      });
+      expect(fromThread).toMatchObject({ code: "capability_denied" });
+
+      const { result: fromOutside } = yield* runTool({
+        shell: liveThreadShell(threadId),
+        thread: false,
+        linked: false,
+        tool: FORK_SYNC_BITWARDEN_ACCOUNT_TOOL,
+        params: { email: "work@acme.test", serverUrl: null },
+      });
+      expect(fromOutside).toMatchObject({ code: "capability_denied" });
     }),
   );
 });

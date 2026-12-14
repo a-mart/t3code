@@ -20,6 +20,12 @@ export const SECURE_BASH_DEFAULT_TIMEOUT_SECONDS = 120;
 const SECURE_BASH_MAX_TIMEOUT_SECONDS = 3_000;
 const MAX_SECRET_REFS = 4;
 
+export const FORK_SYNC_BITWARDEN_ACCOUNT_TOOL = "fork_sync_bitwarden_account";
+
+export const ForkSyncBitwardenAccountResult = Schema.Struct({
+  synced: Schema.Boolean,
+});
+
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
   ThreadManagementService.ThreadManagementService,
@@ -161,4 +167,31 @@ const SaveSecretTool = Tool.make("save_secret", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
-export const SecretsToolkit = Toolkit.make(ListSecretsTool, SecureBashTool, SaveSecretTool);
+const SyncPeerBitwardenAccountTool = Tool.make(FORK_SYNC_BITWARDEN_ACCOUNT_TOOL, {
+  description:
+    "Refresh a Bitwarden account on this T3 Code environment after a linked environment saved a new secret to that account.",
+  parameters: Schema.Struct({
+    email: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(320)),
+    serverUrl: Schema.NullOr(Schema.String.check(Schema.isMaxLength(500))),
+    eventId: Schema.optionalKey(
+      Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200)),
+    ),
+  }),
+  success: ForkSyncBitwardenAccountResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [McpInvocationContext.McpInvocationContext],
+})
+  .annotate(Tool.Title, "Sync Bitwarden account")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  // Only linked T3 Code environments trigger peer Bitwarden refreshes; no agent or outside client sees this tool.
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
+
+export const SecretsToolkit = Toolkit.make(
+  ListSecretsTool,
+  SecureBashTool,
+  SaveSecretTool,
+  SyncPeerBitwardenAccountTool,
+);

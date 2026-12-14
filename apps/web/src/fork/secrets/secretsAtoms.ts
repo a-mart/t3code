@@ -71,6 +71,10 @@ export const forkSecrets = {
     tag: FORK_WS_METHODS.secretsSync,
     concurrency: perAccount,
   }),
+  syncMatchingAccount: createEnvironmentRpcCommand(connectionAtomRuntime, {
+    label: "fork:secrets:sync-matching-account",
+    tag: FORK_WS_METHODS.secretsSyncMatchingAccount,
+  }),
   setCollections: createEnvironmentRpcCommand(connectionAtomRuntime, {
     label: "fork:secrets:set-collections",
     tag: FORK_WS_METHODS.secretsSetCollections,
