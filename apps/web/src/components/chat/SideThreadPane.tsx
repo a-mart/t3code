@@ -65,6 +65,7 @@ import {
   toSubagentElapsedInput,
 } from "./threadSubagentsPanel.logic";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { MoveDelegatedThreadToSidebarButton } from "../../fork/delegatedThread/MoveDelegatedThreadToSidebarButton"; // fork:
 import { MoveSideChatToSidebarButton } from "../../fork/sideChat/MoveSideChatToSidebarButton"; // fork:
 
 export function SubagentPaneHeader(props: {
@@ -461,6 +462,12 @@ export default function SideThreadPane(props: {
                   side="bottom"
                 />
               ) : null}
+              {/* fork: delegated thread promotion */}
+              <MoveDelegatedThreadToSidebarButton
+                threadRef={threadRef}
+                disabled={!canOperate}
+                onPromoted={props.onOpenInMainView}
+              />
             </>
           }
         />

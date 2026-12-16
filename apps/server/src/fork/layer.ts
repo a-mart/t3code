@@ -5,6 +5,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as OrchestrationRuntime from "../orchestration-v2/runtimeLayer.ts";
 import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecutor.ts";
 
+import * as DelegatedThreadPromotion from "./delegatedThread/DelegatedThreadPromotion.ts";
 import * as BitwardenCli from "./secrets/BitwardenCli.ts";
 import * as DockerRunner from "./secrets/DockerRunner.ts";
 import * as Nono from "./secrets/Nono.ts";
@@ -31,16 +32,15 @@ export const layer = SecretsService.layer.pipe(
  * instead. Layers memoize by reference, so these share the orchestrator's thread
  * locks and event sink.
  */
+const promotionDeps = Layer.mergeAll(
+  ProjectionStore.layer,
+  OrchestrationRuntime.layerEventSink,
+  IdAllocator.layer,
+  ThreadCommandExecutor.layer,
+);
+
 export const runtimeLayer = Layer.mergeAll(
   SkillsService.layer,
-  SideChatPromotion.layer.pipe(
-    Layer.provide(
-      Layer.mergeAll(
-        ProjectionStore.layer,
-        OrchestrationRuntime.layerEventSink,
-        IdAllocator.layer,
-        ThreadCommandExecutor.layer,
-      ),
-    ),
-  ),
+  SideChatPromotion.layer.pipe(Layer.provide(promotionDeps)),
+  DelegatedThreadPromotion.layer.pipe(Layer.provide(promotionDeps)),
 );

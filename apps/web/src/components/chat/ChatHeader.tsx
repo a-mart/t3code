@@ -52,6 +52,7 @@ import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import { useClientSettings } from "../../hooks/useSettings";
 import { GuestShareIndicator } from "./GuestShareControls";
+import { MoveDelegatedThreadToSidebarButton } from "../../fork/delegatedThread/MoveDelegatedThreadToSidebarButton"; // fork:
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
 
 interface ChatHeaderProps {
@@ -449,6 +450,13 @@ export const ChatHeader = memo(function ChatHeader({
         </WorkspaceBreadcrumbItem>
       </WorkspaceBreadcrumb>
       {isServerThread ? <GuestShareIndicator threadRef={activeThreadRef} /> : null}
+      {/* fork: delegated thread promotion */}
+      {isServerThread ? (
+        <MoveDelegatedThreadToSidebarButton
+          threadRef={activeThreadRef}
+          disabled={!canOperateThread}
+        />
+      ) : null}
     </div>
   );
 });

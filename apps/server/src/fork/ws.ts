@@ -3,6 +3,7 @@ import {
   FORK_WS_METHODS,
   isForkSecretSaveTurnItemId,
   SecretRequestError,
+  type ForkDelegatedThreadPromoteInput,
   type ForkHubFinishLoginInput,
   type ForkHubStartLoginInput,
   type ForkHubStatusInput,
@@ -34,6 +35,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as UsageLimitSources from "../usage/UsageLimitSources.ts";
+import * as DelegatedThreadPromotion from "./delegatedThread/DelegatedThreadPromotion.ts";
 import * as HubApi from "./hub/hubApi.ts";
 import * as SecretsService from "./secrets/SecretsService.ts";
 import * as SideChatPromotion from "./sideChat/SideChatPromotion.ts";
@@ -161,6 +163,9 @@ export const handlers = Effect.gen(function* () {
   );
   const usageLimitSources = yield* Effect.serviceOption(UsageLimitSources.UsageLimitSources);
   const sideChatPromotion = yield* Effect.serviceOption(SideChatPromotion.SideChatPromotion);
+  const delegatedThreadPromotion = yield* Effect.serviceOption(
+    DelegatedThreadPromotion.DelegatedThreadPromotion,
+  );
   const httpClient = yield* Effect.serviceOption(HttpClient.HttpClient);
   const hub = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     Option.match(httpClient, {
@@ -186,6 +191,12 @@ export const handlers = Effect.gen(function* () {
     [FORK_WS_METHODS.sideChatPromote]: (input: ForkSideChatPromoteInput) =>
       Option.match(sideChatPromotion, {
         onNone: () => Effect.die(new Error("Side chat promotion isn't running on this server.")),
+        onSome: (promotion) => promotion.promote(input.threadId).pipe(Effect.as({})),
+      }),
+    [FORK_WS_METHODS.delegatedThreadPromote]: (input: ForkDelegatedThreadPromoteInput) =>
+      Option.match(delegatedThreadPromotion, {
+        onNone: () =>
+          Effect.die(new Error("Delegated thread promotion isn't running on this server.")),
         onSome: (promotion) => promotion.promote(input.threadId).pipe(Effect.as({})),
       }),
     [FORK_WS_METHODS.skillsGetState]: () => skills((s) => s.getState),
