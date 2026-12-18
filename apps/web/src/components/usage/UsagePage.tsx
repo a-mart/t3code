@@ -116,6 +116,10 @@ import {
   saveUsagePagePreferences,
   type UsagePagePreferences,
 } from "./usagePagePreferences";
+import {
+  ForkUsageCostColumnToggle,
+  useForkHideCostColumn,
+} from "../../fork/usage/UsageCostColumnToggle"; // fork:
 
 function isUsageMetric(value: string | null | undefined): value is UsageMetric {
   return METRIC_OPTIONS.some((option) => option.value === value);
@@ -653,6 +657,7 @@ function UsageOverview({
   const locale = useLocale();
   const m = useMessages();
   const [breakdown, setBreakdown] = useState<"model" | "time">("model");
+  const [hideCostColumn] = useForkHideCostColumn(); // fork:
   const shownHourly = shownWindow.resolution === "hour";
   const loading = usageLoading(showingKept, selectedEnvironments, refreshingUsage, hiddenProviders);
   // Copy the primitive; JSX reads of loading.partial would merge all derivations into one compiler cache
@@ -919,6 +924,7 @@ function UsageOverview({
           <h2 className="text-sm font-medium text-foreground">
             <T>Breakdown</T>
           </h2>
+          {breakdown === "model" ? <ForkUsageCostColumnToggle /> : null} {/* fork: */}
           <ToggleGroup
             aria-label={gt`Usage breakdown`}
             variant="segmented"
@@ -949,7 +955,8 @@ function UsageOverview({
                 <th className="w-full py-2 text-left font-normal">
                   <T>Model</T>
                 </th>
-                <th className="py-2 pl-6 font-normal">
+                <th className={cn("py-2 pl-6 font-normal", hideCostColumn && "hidden")}>
+                  {/* fork: */}
                   <T>Cost</T>
                 </th>
                 <th className="hidden py-2 pl-6 font-normal sm:table-cell">
@@ -1004,7 +1011,14 @@ function UsageOverview({
                           </div>
                         ) : null}
                       </td>
-                      <td className={cn("py-2.5 pl-6 text-foreground", rowFigures)}>
+                      <td
+                        className={cn(
+                          "py-2.5 pl-6 text-foreground",
+                          rowFigures,
+                          hideCostColumn && "hidden",
+                        )}
+                      >
+                        {/* fork: */}
                         {isModelCostUnknown(model) ? (
                           <span className="text-muted-foreground">
                             <T>Unpriced</T>
