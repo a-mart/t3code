@@ -894,6 +894,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
             baseBranch: detail.baseBranch,
             headSha: report.next.headSha,
             report,
+            checks: detail.checks, // fork: list passed check names in checks-passed wakes
           }),
           includesRemarks: report.changes.some((change) => change.kind === "remarks"),
         };

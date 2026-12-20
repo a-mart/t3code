@@ -918,19 +918,17 @@ it.layer(layerTest)("PullRequestWatchReactor", (it) => {
         yield* worker.drain();
         assert.isTrue((yield* watch)?.checksPending);
         assert.deepEqual(yield* summaries, ["#470: new comments"]);
-        assert.equal(probes, live ? 0 : 1);
+        // fork: GitHub polls running checks too (SSE requires opt-in app auth and misses commit statuses).
+        assert.equal(probes, 1);
         assert.equal(details, 1);
         // Only the commit status changes. At t=60 the detail cached at t=10 is still valid.
         status = "success";
         yield* TestClock.adjust("17 seconds");
         yield* worker.drain();
-        assert.equal((yield* watch)?.checksPending, live);
-        assert.deepEqual(
-          yield* summaries,
-          live ? ["#470: new comments"] : ["#470: new comments", "#470: checks passed"],
-        );
+        assert.equal((yield* watch)?.checksPending, false); // fork:
+        assert.deepEqual(yield* summaries, ["#470: new comments", "#470: checks passed"]); // fork:
         yield* TestClock.adjust("30 seconds");
-        assert.equal(probes, live ? 0 : 2);
+        assert.equal(probes, 2); // fork:
         yield* setWatching(false);
       }),
   );

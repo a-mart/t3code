@@ -413,9 +413,17 @@ function listed<T>(items: ReadonlyArray<T>, line: (item: T) => string): Array<st
 const failedCheckLine = (check: PullRequestCheck) =>
   `  - ${check.name}${check.status === "failure" ? "" : ` (${check.status})`}${check.url ? ` ${check.url}` : ""}`;
 
+// fork: format passed check lines in checks-passed wakes.
+const passedCheckLine = (check: PullRequestCheck) =>
+  `  - ${check.name}${check.status === "success" ? "" : ` (${check.status})`}`;
+
 function changeLines(
   change: PullRequestWatchChange,
-  context: { readonly baseBranch: string; readonly commit: string },
+  context: {
+    readonly baseBranch: string;
+    readonly commit: string;
+    readonly checks?: ReadonlyArray<PullRequestCheck> | undefined; // fork:
+  },
 ): Array<string> {
   switch (change.kind) {
     case "checks-failed":
@@ -430,10 +438,16 @@ function changeLines(
         `- Checks are waiting for approval or action from a maintainer${context.commit}:`,
         ...listed(change.checks, (check) => `  - ${check.name}${check.url ? ` ${check.url}` : ""}`),
       ];
-    case "checks-passed":
-      return [
-        `- All ${change.count} ${change.required ? "required " : ""}${change.count === 1 ? "check" : "checks"} passed${context.commit}.`,
-      ];
+    case "checks-passed": {
+      // fork: list passed check names so agents know which checks finished without guessing.
+      const passedChecks = (context.checks ?? []).filter(
+        (check) => check.placeholder !== true && (!change.required || check.required === true),
+      );
+      const heading = `- All ${change.count} ${change.required ? "required " : ""}${change.count === 1 ? "check" : "checks"} passed${context.commit}`;
+      return passedChecks.length > 0
+        ? [`${heading}:`, ...listed(passedChecks, passedCheckLine)]
+        : [`${heading}.`];
+    }
     case "remarks":
       return [
         `- ${change.remarks.length} new ${change.remarks.length === 1 ? "comment" : "comments"}:`,
@@ -541,11 +555,13 @@ export function pullRequestWatchMessage(input: {
   readonly baseBranch: string;
   readonly headSha: string | null;
   readonly report: PullRequestWatchReport;
+  readonly checks?: ReadonlyArray<PullRequestCheck>; // fork:
 }): { readonly text: string; readonly notification: OrchestrationV2Notification } {
   const { changes, exhausted } = input.report;
   const context = {
     baseBranch: input.baseBranch,
     commit: input.headSha === null ? "" : ` on ${input.headSha.slice(0, 7)}`,
+    checks: input.checks, // fork:
   };
   const text = [
     `Update on pull request #${input.number} (${input.url}), which T3 Code is watching for you:`,

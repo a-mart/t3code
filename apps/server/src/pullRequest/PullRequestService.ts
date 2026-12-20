@@ -5202,14 +5202,13 @@ const make = Effect.gen(function* () {
     detail: credentialCached(detail),
     checks: credentialCached((input) => Cache.get(checksCache, refCacheKey(input))),
     pollsChecks: (kind) =>
-      registry
-        .loaded()
-        .some(
-          (api) =>
-            api.kind === kind &&
-            api.changeRequestEvents === undefined &&
-            api.getChangeRequestChecks !== undefined,
-        ),
+      registry.loaded().some(
+        (api) =>
+          api.kind === kind &&
+          // fork: GitHub event streams require opt-in app auth and miss commit statuses.
+          (api.changeRequestEvents === undefined || api.kind === "github") &&
+          api.getChangeRequestChecks !== undefined,
+      ),
     watchFingerprint: credentialCached((input) =>
       Cache.get(watchFingerprintCache, refCacheKey(input)),
     ),

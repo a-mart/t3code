@@ -930,4 +930,57 @@ describe("pullRequestWatchMessage", () => {
       "Update the PR description too",
     );
   });
+
+  // fork: list passed check names in checks-passed wakes.
+  it("lists passed check names when checks are provided", () => {
+    const checks = [
+      { name: "verify", status: "success" as const, description: null, url: null, required: true },
+      {
+        name: "Boneyard / Neon High #981",
+        status: "success" as const,
+        description: null,
+        url: null,
+      },
+      { name: "docs", status: "skipped" as const, description: null, url: null },
+      {
+        name: "Workflow approval status",
+        status: "action-required" as const,
+        description: null,
+        url: null,
+        placeholder: true,
+      },
+    ];
+    const requiredOnly = pullRequestWatchMessage({
+      number: 981,
+      url: "https://github.com/acme/app/pull/981",
+      baseBranch: "main",
+      headSha: "0123456789abcdef",
+      checks,
+      report: {
+        changes: [{ kind: "checks-passed", count: 1, required: true }],
+        next: watch(),
+        exhausted: false,
+      },
+    });
+    assert.include(requiredOnly.text, "- All 1 required check passed on 0123456:\n  - verify\n");
+    assert.notInclude(requiredOnly.text, "Boneyard / Neon High #981");
+
+    const allChecks = pullRequestWatchMessage({
+      number: 981,
+      url: "https://github.com/acme/app/pull/981",
+      baseBranch: "main",
+      headSha: "0123456789abcdef",
+      checks,
+      report: {
+        changes: [{ kind: "checks-passed", count: 3, required: false }],
+        next: watch(),
+        exhausted: false,
+      },
+    });
+    assert.include(
+      allChecks.text,
+      "- All 3 checks passed on 0123456:\n  - verify\n  - Boneyard / Neon High #981\n  - docs (skipped)\n",
+    );
+    assert.notInclude(allChecks.text, "Workflow approval status");
+  });
 });
