@@ -99,7 +99,8 @@ import { useProjects } from "../../state/entities";
 import { useEnvironmentQuery } from "../../state/query";
 import { useEnvironmentScope, usePreparedConnection } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { formatRelativeTimeLabel } from "../../timestampFormat";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
+import { mSource } from "gt-react";
 import { forkSecrets } from "./secretsAtoms";
 import {
   BITWARDEN_SERVERS,
@@ -776,7 +777,7 @@ function AccountBlock({
     account.label && account.email ? account.email : null,
     connected ? `on ${serverHost(account.serverUrl)}` : `Server: ${serverHost(account.serverUrl)}`,
     account.lastSyncedAt
-      ? `· synced ${formatRelativeTimeLabel(account.lastSyncedAt, Date.parse(`${nowMinute}:00.000Z`))}`
+      ? `· synced ${formatRelativeTimeLabel(account.lastSyncedAt, mSource, Date.parse(`${nowMinute}:00.000Z`))}`
       : null,
   ].filter(Boolean);
 

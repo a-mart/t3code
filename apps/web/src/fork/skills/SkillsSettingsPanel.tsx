@@ -54,7 +54,8 @@ import { useEnvironmentQuery } from "../../state/query";
 import { providersIgnoringCheckedAtAtom } from "../../state/server";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
-import { formatRelativeTimeLabel } from "../../timestampFormat";
+import { formatRelativeTimeLabel } from "@t3tools/client-runtime/relative-time";
+import { mSource } from "gt-react";
 import { forkSkills } from "./skillsAtoms";
 import { groupOtherSkills, parseTags, type OtherSkillGroup } from "./skillsSettings.logic";
 
@@ -299,7 +300,7 @@ function RepositorySection(props: RepositorySectionProps) {
       ? `At ${state.commit}${state.commitSubject ? ` ${state.commitSubject}` : ""}`
       : null,
     state.lastSyncedAt
-      ? `· synced ${formatRelativeTimeLabel(state.lastSyncedAt, Date.parse(`${nowMinute}:00.000Z`))}`
+      ? `· synced ${formatRelativeTimeLabel(state.lastSyncedAt, mSource, Date.parse(`${nowMinute}:00.000Z`))}`
       : "· not synced yet",
   ]
     .filter(Boolean)
