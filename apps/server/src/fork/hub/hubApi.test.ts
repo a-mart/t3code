@@ -1,5 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
-import type { UsageLimitSourceId } from "@t3tools/contracts";
+import type { UsageLimitSourceId } from "@t3tools/contracts/usageLimitSourceId";
 import * as Effect from "effect/Effect";
 
 import { checkRedirect, statusFromDashboard } from "./hubApi.ts";

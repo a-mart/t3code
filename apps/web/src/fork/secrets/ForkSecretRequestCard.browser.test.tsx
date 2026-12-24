@@ -1,14 +1,11 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fork card is tested against mocked RPC atoms
+import { EnvironmentId, ProjectId, ThreadId, TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   FORK_SECRET_SAVE_TURN_ITEM_PREFIX,
-  ProjectId,
-  ThreadId,
-  TurnItemId,
   type ForkSecretPendingSave,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/secrets";
 import type { SecretRequestItem } from "@t3tools/client-runtime/secret-request";
-import { AsyncResult } from "effect/reactivity";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

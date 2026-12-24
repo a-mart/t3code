@@ -1,4 +1,5 @@
-import { AuthSettingsWriteScope, type EnvironmentId } from "@t3tools/contracts";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import { runAtomCommand } from "@t3tools/client-runtime/state/runtime";
 
 import { appAtomRegistry } from "../../rpc/atomRegistry";

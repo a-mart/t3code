@@ -1,4 +1,4 @@
-import { isValidForkSkillName } from "@t3tools/contracts";
+import { isValidForkSkillName } from "@t3tools/contracts/fork/skills";
 import { parse as parseYamlDocument } from "yaml";
 
 const FRONTMATTER_PATTERN = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;

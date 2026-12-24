@@ -1,11 +1,11 @@
 import {
   CommandId,
-  FORK_SECRET_SAVE_TURN_ITEM_PREFIX,
-  OrchestratorMcpFailure,
   TurnItemId,
   type ProjectId,
   type SecretRef,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/baseSchemas";
+import { FORK_SECRET_SAVE_TURN_ITEM_PREFIX } from "@t3tools/contracts/fork/secrets";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Duration from "effect/Duration";

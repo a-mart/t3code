@@ -3,10 +3,10 @@ import {
   AuthOrchestrationOperateScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
-  FORK_WS_METHODS,
-  WsRpcGroup,
-  type ForkSecretsState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/auth";
+import { FORK_WS_METHODS } from "@t3tools/contracts/fork/rpc";
+import { type ForkSecretsState } from "@t3tools/contracts/fork/secrets";
+import { WsRpcGroup } from "@t3tools/contracts/rpc";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as RpcTest from "effect/rpc/RpcTest";

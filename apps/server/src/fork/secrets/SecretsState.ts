@@ -4,17 +4,17 @@
  * metadata only: account info, collections with project grants, item names,
  * usernames, aliases, and grants.
  */
+import { ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   ForkSecretItem,
   ForkSecretsAccount,
   ForkSecretsCollection,
   ForkSecretsError,
   ForkSecretsSaveDestination,
-  ProjectId,
   forkSecretAliasFromName,
   isValidForkSecretAlias,
   FORK_SECRET_ALIAS_MAX_LENGTH,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/secrets";
 import * as Clock from "effect/Clock";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Effect from "effect/Effect";

@@ -2,6 +2,7 @@
 // Command admission and every change that removes access (lock, log out, ungrant, collection
 // change, account removal) share one state lock, so a revocation lands before a command is
 // admitted or stops it after.
+import { type ProjectId, type ThreadId, type TurnItemId } from "@t3tools/contracts/baseSchemas";
 import {
   ForkSecretsError,
   forkSecretAccountDisplayName,
@@ -36,10 +37,7 @@ import {
   type ForkSecretsUpdateAccountInput,
   type ForkSecretsUpdateCollectionInput,
   type ForkSecretsUpdateItemInput,
-  type ProjectId,
-  type ThreadId,
-  type TurnItemId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/secrets";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

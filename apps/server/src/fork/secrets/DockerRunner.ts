@@ -3,7 +3,7 @@
  * Runs `secure_bash` commands in hardened Linux containers through Docker on Windows.
  * Containers hold only the workspace, retire on lock/revocation/idle, and self-stop if T3 dies.
  */
-import type { ProjectId } from "@t3tools/contracts";
+import type { ProjectId } from "@t3tools/contracts/baseSchemas";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";

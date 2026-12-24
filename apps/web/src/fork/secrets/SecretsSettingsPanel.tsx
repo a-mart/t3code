@@ -1,11 +1,11 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork settings ship in English only */
 import { Menu as MenuPrimitive } from "@base-ui/react/menu";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { type EnvironmentId, type ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthSettingsWriteScope,
   forkSecretAccountDisplayName,
   forkSecretCollectionGrant,
   forkSecretCollectionLabel,
-  type EnvironmentId,
   type ForkSecretGrant,
   type ForkSecretItem,
   type ForkSecretsAccountState,
@@ -14,8 +14,7 @@ import {
   type ForkSecretsDocker,
   type ForkSecretsSaveDestination,
   type ForkSecretsState,
-  type ProjectId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/secrets";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,

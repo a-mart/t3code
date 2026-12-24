@@ -1,17 +1,13 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fakes the upstream services the handlers call; fork services have no Story harness
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
-  NodeId,
-  OrchestratorMcpFailure,
-  ProjectId,
-  ProviderInstanceId,
-  RunId,
-  ThreadId,
   type OrchestrationV2ServerCommand,
   type OrchestrationV2ThreadShell,
   type OrchestrationV2TurnItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { OrchestratorMcpFailure } from "@t3tools/contracts/orchestratorMcp";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";

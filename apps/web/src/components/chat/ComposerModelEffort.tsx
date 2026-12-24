@@ -5,7 +5,9 @@ import {
   selectableProviderOptionChoices,
   serviceTierSpeed,
 } from "@t3tools/client-runtime/model-traits";
-import type { EnvironmentId, ProviderOptionDescriptor, RuntimeMode } from "@t3tools/contracts"; // fork:
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas"; // fork:
+import type { ProviderOptionDescriptor } from "@t3tools/contracts/model";
+import type { RuntimeMode } from "@t3tools/contracts/providerPolicy";
 import type { EffortDisplay } from "@t3tools/contracts/settings";
 import { getProviderOptionCurrentLabel } from "@t3tools/shared/model";
 import { mSource, msg, T, useGT, useMessages } from "gt-react";
@@ -13,6 +15,7 @@ import { CheckIcon, ChevronRightIcon, ChevronUpIcon, WorkflowIcon } from "lucide
 import { type KeyboardEvent, type ReactNode, use, useRef, useState } from "react";
 
 import type { MessageResolver } from "~/i18n/messages";
+import { surfaceShortcutKey } from "~/lib/surfaceShortcutKey";
 import { cn } from "~/lib/utils";
 import {
   Menu,
@@ -262,11 +265,14 @@ function moveBetweenRows(event: KeyboardEvent<HTMLElement>) {
     event.currentTarget.querySelectorAll<HTMLButtonElement>("[data-effort-row]:not(:disabled)"),
   );
   const index = rows.findIndex((row) => row === event.currentTarget.ownerDocument.activeElement);
+  const nextLevel = (key: string) =>
+    [...rows.slice(index + 1), ...rows.slice(0, index + 1)].find((row) =>
+      row.dataset.effortLevel?.toLowerCase().startsWith(key.toLowerCase()),
+    );
+  // The typed letter goes first, so a translated level is found by its own first letter.
   const next = arrow
     ? rows[Math.min(rows.length - 1, Math.max(0, index + (event.key === "ArrowDown" ? 1 : -1)))]
-    : [...rows.slice(index + 1), ...rows.slice(0, index + 1)].find((row) =>
-        row.dataset.effortLevel?.toLowerCase().startsWith(event.key.toLowerCase()),
-      );
+    : (nextLevel(event.key) ?? nextLevel(surfaceShortcutKey(event.nativeEvent) ?? event.key));
   if (!next) return;
   event.preventDefault();
   event.stopPropagation();

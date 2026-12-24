@@ -1,12 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork settings ship in English only */
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
 import {
-  AuthSettingsWriteScope,
   forkSecretAccountDisplayName,
   forkSecretCollectionGrant,
   forkSecretCollectionGrantIncludes,
   forkSecretCollectionLabel,
   type ForkSecretsState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/secrets";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,

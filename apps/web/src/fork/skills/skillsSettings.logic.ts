@@ -1,8 +1,6 @@
-import {
-  PROVIDER_DISPLAY_NAMES,
-  type ForkSkillsLibrarySkill,
-  type ServerProvider,
-} from "@t3tools/contracts";
+import { type ForkSkillsLibrarySkill } from "@t3tools/contracts/fork/skills";
+import { PROVIDER_DISPLAY_NAMES } from "@t3tools/contracts/model";
+import { type ServerProvider } from "@t3tools/contracts/server";
 
 export interface OtherSkillLocation {
   /** The skill folder, which `skillsRead` accepts. */

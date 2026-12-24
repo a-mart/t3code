@@ -1,4 +1,5 @@
-import { CommandId, ForkSideChatError, type ThreadId } from "@t3tools/contracts";
+import { CommandId, type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ForkSideChatError } from "@t3tools/contracts/fork/sideChat";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
 import * as SecureRandom from "effect/crypto/SecureRandom";

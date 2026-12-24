@@ -1,13 +1,13 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork settings ship in English only */
 import { useAtomValue } from "@effect/atom-react";
+import { AuthSettingsWriteScope } from "@t3tools/contracts/auth";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthSettingsWriteScope,
-  type EnvironmentId,
   type ForkSkillConflict,
   type ForkSkillsConfigureInput,
   type ForkSkillsLibrarySkill,
   type ForkSkillsState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/skills";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,

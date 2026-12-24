@@ -1,4 +1,4 @@
-import { FORK_WS_METHODS } from "@t3tools/contracts";
+import { FORK_WS_METHODS } from "@t3tools/contracts/fork/rpc";
 
 type ForkWsMethod = (typeof FORK_WS_METHODS)[keyof typeof FORK_WS_METHODS];
 

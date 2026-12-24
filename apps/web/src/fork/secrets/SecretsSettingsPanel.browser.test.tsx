@@ -1,6 +1,7 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fork panel is tested against mocked RPC atoms
-import { EnvironmentId, ProjectId, type ForkSecretsState } from "@t3tools/contracts";
-import { AsyncResult } from "effect/reactivity";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
+import { type ForkSecretsState } from "@t3tools/contracts/fork/secrets";
+import * as AsyncResult from "effect/reactivity/AsyncResult";
 import { describe, expect, it, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
 

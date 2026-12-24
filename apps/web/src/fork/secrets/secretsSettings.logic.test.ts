@@ -6,13 +6,12 @@ import {
   type ConnectionRoute,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
+import { EnvironmentId, ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
-  ProjectId,
   type ForkSecretItem,
   type ForkSecretsAccountState,
   type ForkSecretsState,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/secrets";
 import * as Option from "effect/Option";
 import { describe, expect, it } from "vite-plus/test";
 

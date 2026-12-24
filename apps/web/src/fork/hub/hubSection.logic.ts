@@ -1,5 +1,5 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork UI ships in English only */
-import type { ForkHubAccount, ForkHubStatus } from "@t3tools/contracts";
+import type { ForkHubAccount, ForkHubStatus } from "@t3tools/contracts/fork/hub";
 
 const STRATEGY_TEXT: Record<string, string> = {
   "soonest-reset": "Spends the account whose week resets first",

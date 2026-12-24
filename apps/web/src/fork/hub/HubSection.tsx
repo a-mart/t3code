@@ -1,14 +1,14 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork UI ships in English only */
+import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
-  AuthProvidersManageScope,
-  ProviderDriverKind,
-  type EnvironmentId,
   type ForkHubAccount,
   type ForkHubDay,
   type ForkHubProvider,
   type ForkHubStatus,
-  type UsageLimitSourceSnapshot,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/hub";
+import { ProviderDriverKind } from "@t3tools/contracts/providerInstance";
+import { type UsageLimitSourceSnapshot } from "@t3tools/contracts/providerUsageLimits";
 import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,

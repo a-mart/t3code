@@ -1,6 +1,6 @@
 // A nono (github.com/nolabs-ai/nono) counts only once it has applied a sandbox on this host:
 // Linux needs a kernel with Landlock, so a copy can be present and still unable to sandbox.
-import { ForkSecretsError, type ForkSecretsFailureReason } from "@t3tools/contracts";
+import { ForkSecretsError, type ForkSecretsFailureReason } from "@t3tools/contracts/fork/secrets";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -10,7 +10,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
-import { HttpClient } from "effect/http";
+import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 

@@ -7,6 +7,7 @@ import {
   type ConnectionCatalogEntry,
   type PreparedConnection,
 } from "@t3tools/client-runtime/connection";
+import { type ProjectId } from "@t3tools/contracts/baseSchemas";
 import {
   forkSecretAccountDisplayName,
   forkSecretCollectionGrant,
@@ -20,8 +21,7 @@ import {
   type ForkSecretsCollection,
   type ForkSecretsSaveDestination,
   type ForkSecretsState,
-  type ProjectId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/secrets";
 
 export type UnlockTransportProblem = "relay" | "plaintext";
 

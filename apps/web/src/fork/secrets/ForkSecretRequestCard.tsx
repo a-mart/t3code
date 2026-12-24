@@ -1,12 +1,12 @@
 /* oxlint-disable t3code/no-untranslated-copy -- fork UI ships in English only */
+import { type EnvironmentId } from "@t3tools/contracts/baseSchemas";
 import {
   forkSecretCollectionLabel,
   isForkSecretSaveTurnItemId,
-  type EnvironmentId,
   type ForkSecretPendingSave,
   type ForkSecretSaveDestinationOption,
-  type OrchestrationV2ProjectedTurnItem,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/fork/secrets";
+import { type OrchestrationV2ProjectedTurnItem } from "@t3tools/contracts/orchestrationV2";
 import { secretRequestLink, type SecretRequestItem } from "@t3tools/client-runtime/secret-request";
 import {
   isAtomCommandInterrupted,

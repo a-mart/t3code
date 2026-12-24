@@ -1,14 +1,14 @@
+import { SecretRef, TrimmedNonEmptyString } from "@t3tools/contracts/baseSchemas";
+import { FORK_SECRET_ALIAS_MAX_LENGTH, ForkSecretKind } from "@t3tools/contracts/fork/secrets";
 import {
-  FORK_SECRET_ALIAS_MAX_LENGTH,
-  ForkSecretKind,
   OrchestratorMcpClientRequestId,
   OrchestratorMcpFailure,
-  SecretRef,
-  TrimmedNonEmptyString,
-  secretRequestPageUrl,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestratorMcp";
+import { secretRequestPageUrl } from "@t3tools/contracts/secretRequest";
 import * as Schema from "effect/Schema";
-import { McpSchema, Tool, Toolkit } from "effect/ai";
+import * as McpSchema from "effect/ai/McpSchema";
+import * as Tool from "effect/ai/Tool";
+import * as Toolkit from "effect/ai/Toolkit";
 
 import * as McpInvocationContext from "../../../mcp/McpInvocationContext.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";

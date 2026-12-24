@@ -1,9 +1,9 @@
+import { type ThreadId } from "@t3tools/contracts/baseSchemas";
+import { ForkDelegatedThreadError } from "@t3tools/contracts/fork/delegatedThread";
 import {
-  ForkDelegatedThreadError,
   isDelegatedAppThread,
   isProviderNativeSubagentThread,
-  type ThreadId,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";

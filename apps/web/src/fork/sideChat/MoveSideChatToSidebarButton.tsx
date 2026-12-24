@@ -4,7 +4,8 @@ import {
   isAtomCommandInterrupted,
   squashAtomCommandFailure,
 } from "@t3tools/client-runtime/state/runtime";
-import { FORK_WS_METHODS, type ScopedThreadRef } from "@t3tools/contracts";
+import { type ScopedThreadRef } from "@t3tools/contracts/environment";
+import { FORK_WS_METHODS } from "@t3tools/contracts/fork/rpc";
 import { useState } from "react";
 
 import { Button } from "../../components/ui/button";

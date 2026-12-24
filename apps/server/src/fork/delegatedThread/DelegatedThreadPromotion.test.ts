@@ -1,16 +1,14 @@
 // oxlint-disable t3code/no-mock-soup-in-tests -- fakes the upstream projection and event sink services at the seam
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { describe, expect, it } from "@effect/vitest";
+import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
-  EnvironmentId,
   type OrchestrationV2AppThread,
   type OrchestrationV2DomainEvent,
-  ProjectId,
-  ProviderInstanceId,
-  ThreadId,
   isDelegatedAppThread,
   isListedThreadLineage,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/orchestrationV2";
+import { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
