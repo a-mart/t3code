@@ -352,7 +352,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
           ) : null,
           context:
             visible.context && props.usage.contextWindow ? (
-              <ThreadDetailsContext usage={props.usage.contextWindow} />
+              // fork: only persisted threads have a compaction count.
+              <ThreadDetailsContext
+                usage={props.usage.contextWindow}
+                threadRef={props.isServerThread ? activeThreadRef : null}
+              />
             ) : null,
           machineLoad: visible.machineLoad ? (
             <ThreadDetailsMachineLoad environmentId={props.environmentId} />

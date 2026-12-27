@@ -45,6 +45,7 @@ import * as HubApi from "./hub/hubApi.ts";
 import * as SecretsService from "./secrets/SecretsService.ts";
 import * as SideChatPromotion from "./sideChat/SideChatPromotion.ts";
 import * as SkillsService from "./skills/SkillsService.ts";
+import * as ThreadCompactions from "./ThreadCompactions.ts";
 
 const recordSaveCardOutcome = Effect.fn("ForkWs.recordSaveCardOutcome")(function* (
   threadManagement: Option.Option<ThreadManagementService.ThreadManagementService["Service"]>,
@@ -163,6 +164,7 @@ export const handlers = Effect.gen(function* () {
   // services. `server.ts` always provides it.
   const service = yield* Effect.serviceOption(SecretsService.SecretsService);
   const skillsService = yield* Effect.serviceOption(SkillsService.SkillsService);
+  const compactions = yield* Effect.serviceOption(ThreadCompactions.ThreadCompactions);
   const threadManagement = yield* Effect.serviceOption(
     ThreadManagementService.ThreadManagementService,
   );
@@ -193,6 +195,11 @@ export const handlers = Effect.gen(function* () {
     });
 
   return {
+    [FORK_WS_METHODS.threadCompactionCount]: ({ threadId }: { readonly threadId: ThreadId }) =>
+      Option.match(compactions, {
+        onNone: () => Effect.die(new Error("Thread compaction counts are unavailable.")),
+        onSome: (service) => service.count(threadId),
+      }),
     [FORK_WS_METHODS.sideChatPromote]: (input: ForkSideChatPromoteInput) =>
       Option.match(sideChatPromotion, {
         onNone: () => Effect.die(new Error("Side chat promotion isn't running on this server.")),

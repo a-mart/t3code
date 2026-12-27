@@ -13,6 +13,7 @@ import * as SecretsService from "./secrets/SecretsService.ts";
 import * as SecureExec from "./secrets/SecureExec.ts";
 import * as SideChatPromotion from "./sideChat/SideChatPromotion.ts";
 import * as SkillsService from "./skills/SkillsService.ts";
+import * as ThreadCompactions from "./ThreadCompactions.ts";
 
 /**
  * Fork services. `server.ts` provides this once with the runtime services, not
@@ -40,6 +41,7 @@ const promotionDeps = Layer.mergeAll(
 );
 
 export const runtimeLayer = Layer.mergeAll(
+  ThreadCompactions.layer.pipe(Layer.provide(ProjectionStore.layer)),
   SkillsService.layer,
   SideChatPromotion.layer.pipe(Layer.provide(promotionDeps)),
   DelegatedThreadPromotion.layer.pipe(Layer.provide(promotionDeps)),

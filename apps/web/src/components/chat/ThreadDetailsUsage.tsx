@@ -1,6 +1,7 @@
 import { useAtomValue } from "@effect/atom-react";
 import { AuthProvidersManageScope } from "@t3tools/contracts/auth";
 import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ScopedThreadRef } from "@t3tools/contracts/environment"; // fork:
 import type { ProviderInstanceId } from "@t3tools/contracts/providerInstance";
 import type {
   ServerProviderUsageWindow,
@@ -24,6 +25,7 @@ import { msg, part, plural, useGT, useMessages } from "gt-react";
 import { ChevronDownIcon, TrendingUpIcon } from "lucide-react";
 import { useRef, useState, type ReactNode, type RefObject } from "react";
 
+import { useThreadCompactions } from "../../fork/threadCompactions"; // fork:
 import { useLocalStorage } from "../../hooks/useLocalStorage";
 import { useClientSettings, usePrimarySettings } from "../../hooks/useSettings";
 import { useNowMinute } from "../../hooks/useNowMinute";
@@ -346,7 +348,14 @@ function UsageAccessRow({
 }
 
 /** The thread's context window. The bar fills as context is used; the tick marks auto-compaction. */
-export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowSnapshot }) {
+export function ThreadDetailsContext({
+  usage,
+  threadRef = null, // fork:
+}: {
+  readonly usage: ContextWindowSnapshot;
+  readonly threadRef?: ScopedThreadRef | null; // fork:
+}) {
+  const compactions = useThreadCompactions(threadRef); // fork:
   const maxTokens = usage.maxTokens != null && usage.maxTokens > 0 ? usage.maxTokens : null;
   const used =
     maxTokens !== null && usage.usedPercentage !== null
@@ -383,6 +392,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
           context: "token count at which the context is compacted automatically",
         })`Compacts at ${{ tokens: formatContextWindowTokens(threshold, locale) }}`
       : null,
+    compactions?.detail ?? null, // fork:
   ].filter((detail) => detail !== null);
   return (
     <ThreadDetailsSection
@@ -394,6 +404,7 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
       <div className="grid grid-cols-[auto_minmax(3rem,1fr)_auto] gap-x-3 text-xs">
         <UsageRow
           label={gt({ context: "context window row label" })`Context`}
+          labelSuffix={compactions?.inline} // fork:
           fill={used}
           tone={used === null ? null : used >= 90 ? "error" : used >= 80 ? "warning" : null}
           tick={tick}
@@ -434,6 +445,8 @@ export function ThreadDetailsContext({ usage }: { readonly usage: ContextWindowS
                   {formatContextWindowCompactionMessage(threshold, m, locale)}
                 </span>
               ) : null}
+              {/* fork: completed compactions across the thread */}
+              {compactions && <span className="text-muted-foreground">{compactions.detail}</span>}
             </>
           }
         />
@@ -614,6 +627,7 @@ function LimitRow({
 /** One label, hairline, and value row; the whole row opens the details tooltip. With `opensUsage` it links to the usage page. */
 export function UsageRow({
   label,
+  labelSuffix, // fork:
   fill,
   tone,
   tick = null,
@@ -625,6 +639,7 @@ export function UsageRow({
   opensUsage = false,
 }: {
   readonly label: string;
+  readonly labelSuffix?: ReactNode; // fork:
   /** Bar fill from 0 to 100. Null hides the bar. */
   readonly fill: number | null;
   readonly tone: UsageTone;
@@ -663,6 +678,7 @@ export function UsageRow({
       >
         <span className="max-w-28 truncate text-muted-foreground group-hover:text-foreground">
           {label}
+          {labelSuffix /* fork: */}
         </span>
         {fill !== null ? (
           <span className="relative h-[3px] rounded-full bg-muted-foreground/30 dark:bg-muted-foreground/20 forced-colors:outline">

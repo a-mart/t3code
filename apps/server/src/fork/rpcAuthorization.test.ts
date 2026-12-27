@@ -1,6 +1,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
 } from "@t3tools/contracts/auth";
@@ -35,6 +36,12 @@ const OPERATE_SCOPED_SECRETS_METHODS = new Set<string>([
 ]);
 
 describe("fork RPC authorization", () => {
+  it("requires thread read access for compaction counts", () => {
+    expect(RpcAuthorization.RPC_REQUIRED_SCOPES[FORK_WS_METHODS.threadCompactionCount]).toBe(
+      AuthOrchestrationReadScope,
+    );
+  });
+
   it("requires settings permission for admin secrets methods and operate permission for save card prompts", () => {
     for (const method of Object.values(FORK_WS_METHODS).filter((m) =>
       m.startsWith("forkSecrets."),

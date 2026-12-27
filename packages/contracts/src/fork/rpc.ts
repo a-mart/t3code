@@ -4,10 +4,13 @@ import * as RpcGroup from "effect/rpc/RpcGroup";
 
 import {
   AuthOrchestrationOperateScope,
+  AuthOrchestrationReadScope,
   AuthProvidersManageScope,
   AuthSettingsWriteScope,
   EnvironmentAuthorizationError,
 } from "../auth.ts";
+import { NonNegativeInt, ThreadId } from "../baseSchemas.ts";
+import { OrchestrationV2GetThreadProjectionError } from "../orchestrationV2.ts";
 import {
   ForkHubError,
   ForkHubFinishLoginInput,
@@ -48,6 +51,7 @@ import { ForkSideChatError, ForkSideChatPromoteInput } from "./sideChat.ts";
 
 /** Fork-only WebSocket methods. Upstream clients never call them. */
 export const FORK_WS_METHODS = {
+  threadCompactionCount: "forkThread.compactionCount",
   secretsGetState: "forkSecrets.getState",
   secretsConfigure: "forkSecrets.configure",
   secretsAddAccount: "forkSecrets.addAccount",
@@ -99,6 +103,11 @@ const skillsRpc = <const Tag extends string, Payload extends Schema.Top>(
 ) => Rpc.make(tag, { payload, success: ForkSkillsState, error: SkillsRpcError });
 
 export const ForkWsRpcGroup = RpcGroup.make(
+  Rpc.make(FORK_WS_METHODS.threadCompactionCount, {
+    payload: Schema.Struct({ threadId: ThreadId }),
+    success: NonNegativeInt,
+    error: Schema.Union([OrchestrationV2GetThreadProjectionError, EnvironmentAuthorizationError]),
+  }),
   secretsRpc(FORK_WS_METHODS.secretsGetState, EmptyInput),
   secretsRpc(FORK_WS_METHODS.secretsConfigure, ForkSecretsConfigureInput),
   secretsRpc(FORK_WS_METHODS.secretsAddAccount, ForkSecretsAddAccountInput),
@@ -197,6 +206,7 @@ export const FORK_CLIENT_GUARDED_RPC_SCOPES = {
 
 /** Reads, kept out of the client-guarded map because query atoms refuse guarded tags. */
 export const FORK_RPC_REQUIRED_SCOPES = {
+  [FORK_WS_METHODS.threadCompactionCount]: AuthOrchestrationReadScope,
   [FORK_WS_METHODS.secretsGetState]: AuthSettingsWriteScope,
   [FORK_WS_METHODS.secretsGetPendingSave]: AuthOrchestrationOperateScope,
   [FORK_WS_METHODS.hubGetStatus]: AuthProvidersManageScope,
