@@ -28,7 +28,7 @@ done
 
 [ "$(git symbolic-ref --quiet --short HEAD || true)" = main ] || die "check out main first"
 [ -z "$(git status --porcelain)" ] || die "the working tree has uncommitted changes"
-git fetch --quiet origin
+git fetch --quiet --tags origin
 sha="$(git rev-parse HEAD)"
 [ "$sha" = "$(git rev-parse origin/main)" ] || die "push main first; the Linux builder checks out origin"
 gh auth status >/dev/null 2>&1 || die "gh is not signed in"
@@ -114,21 +114,24 @@ scp -q -o BatchMode=yes "$remote/release-cli/t3-$version-*" "$remote/release/*.e
 
 base="$(git tag --merged "$sha" --list 'v*-nightly.*' | grep -Ev '\.[0-9]{6,}$' | sort -V | tail -n 1 || true)"
 [ -n "$base" ] || die "no upstream nightly tag is merged into main; run fork/sync-upstream.sh"
-notes="Upstream $base plus these fork changes:
-
-$(git log --no-merges --format='- %s (%h)' "$base..$sha")"
+notes_file="$logs/release-notes.md"
+with_node node fork/release-notes.ts \
+  --version "$version" \
+  --ref "$sha" \
+  --base "$base" \
+  --output "$notes_file"
 
 if $dry_run; then
   echo
   echo "Dry run. v$version would publish these files from $out:"
   ls -1 "$out" | sed 's/^/  /'
   echo
-  echo "$notes"
+  cat "$notes_file"
   exit 0
 fi
 
 gh release create "v$version" --repo "$FORK_REPO" --target "$sha" --prerelease \
-  --title "T3 Code Fork $version" --notes "$notes" "$out"/*
+  --title "T3 Code Fork $version" --notes-file "$notes_file" "$out"/*
 
 cat <<EOF
 
