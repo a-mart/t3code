@@ -2,15 +2,15 @@ diff --git a/out/electronHttpExecutor.js b/out/electronHttpExecutor.js
 index 0ae9e11..90122d0 100644
 --- a/out/electronHttpExecutor.js
 +++ b/out/electronHttpExecutor.js
-@@ -3,7 +3,54 @@ Object.defineProperty(exports, "__esModule", { value: true });
+@@ -3,7 +3,48 @@ Object.defineProperty(exports, "__esModule", { value: true });
  exports.ElectronHttpExecutor = exports.NET_SESSION_NAME = void 0;
  exports.getNetSession = getNetSession;
  const builder_util_runtime_1 = require("builder-util-runtime");
 +const fs_1 = require("fs");
 +const stream_1 = require("stream");
  exports.NET_SESSION_NAME = "electron-updater";
-+// A stall on a slow link is retried, resuming after the bytes earlier attempts wrote.
-+const DOWNLOAD_STALL_RETRIES = 3;
++// A stalled or cut connection is retried, resuming after the bytes earlier attempts wrote.
++const DOWNLOAD_RETRIES = 3;
 +// fork: GitHub CDN occasionally assigns a TCP socket that crawls at ~20-30 KB/s while a fresh
 +// TCP socket gets 10+ MB/s. Detect slow streams quickly and close Chromium's pooled HTTP/2
 +// sockets so retries open a fresh TCP connection instead of reusing the throttled one.
@@ -22,17 +22,11 @@ index 0ae9e11..90122d0 100644
 +function isDownloadTooSlow(error) {
 +    return error != null && error.message === "Download too slow";
 +}
-+function isDownloadStall(error) {
-+    if (error == null || typeof error.message !== "string") {
-+        return false;
-+    }
-+    return (error.message === "Request timed out" ||
++function isRetryableDownloadError(error) {
++    // fork: also retries "Request has been aborted by the server" and ERR_INCOMPLETE_CHUNKED_ENCODING.
++    return error != null && (error.message === "Request timed out" ||
 +        error.message === "Request has been aborted by the server" ||
-+        error.message === "net::ERR_TIMED_OUT" ||
-+        error.message === "net::ERR_CONNECTION_RESET" ||
-+        error.message === "net::ERR_CONNECTION_CLOSED" ||
-+        error.message === "net::ERR_HTTP2_PROTOCOL_ERROR" ||
-+        error.message === "net::ERR_INCOMPLETE_CHUNKED_ENCODING");
++        /^net::ERR_(?:TIMED_OUT|CONNECTION_(?:RESET|CLOSED|ABORTED|TIMED_OUT)|CONTENT_LENGTH_MISMATCH|HTTP2_PROTOCOL_ERROR|NETWORK_CHANGED|INTERNET_DISCONNECTED|INCOMPLETE_CHUNKED_ENCODING)$/.test(error.message));
 +}
 +// doDownload turns any status >= 400 into this error before a response handler sees it.
 +function isRangeNotSatisfiable(error) {
@@ -57,7 +51,7 @@ index 0ae9e11..90122d0 100644
  function getNetSession() {
      return require("electron").session.fromPartition(exports.NET_SESSION_NAME, {
          cache: false,
-@@ -16,27 +63,166 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
+@@ -16,27 +57,166 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
          this.cachedSession = null;
      }
      async download(url, destination, options) {
@@ -96,8 +90,8 @@ index 0ae9e11..90122d0 100644
 +                    }
 +                    slowAttempts++;
 +                }
-+                else if (isDownloadStall(e)) {
-+                    if (stallAttempts >= DOWNLOAD_STALL_RETRIES) {
++                else if (isRetryableDownloadError(e)) {
++                    if (stallAttempts >= DOWNLOAD_RETRIES) {
 +                        throw e;
 +                    }
 +                    stallAttempts++;
@@ -240,7 +234,7 @@ index 0ae9e11..90122d0 100644
          });
      }
      createRequest(options, callback) {
-@@ -61,6 +247,58 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
+@@ -61,6 +241,58 @@ class ElectronHttpExecutor extends builder_util_runtime_1.HttpExecutor {
          }
          return request;
      }
