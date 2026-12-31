@@ -662,74 +662,70 @@ const make = Effect.gen(function* () {
     function* (cli, session, input) {
       if (!ID_PATTERN.test(input.itemId)) return yield* failure("item_not_found");
       const { dataDirectory: dir, itemId } = input;
-      for (let attempt = 0; attempt < 2; attempt += 1) {
-        const before = yield* vaultStamp(dir);
-        if (caches.get(dir)?.stamp !== before) caches.delete(dir);
-        const cached = caches.get(dir)?.sessions.get(session)?.get(itemId);
-        const bytes = cached
-          ? null
-          : yield* invokeLocked(cli, ["get", "item", itemId], {
-              dataDirectory: dir,
-              onFailure: "locked",
-              session,
-            });
-        const record = bytes && (yield* parseRecord(bytes));
-        const collectionIds = cached?.collectionIds ?? (yield* providerIds(record?.collectionIds));
-        const folderId = cached ? cached.folderId : yield* optionalProviderId(record?.folderId);
-        const matchedCollection = collectionIds.some((id) =>
-          input.allowedCollectionIds.includes(id),
-        );
-        const matchedFolder = folderId !== null && input.allowedFolderIds.includes(folderId);
-        if (!matchedCollection && !matchedFolder) {
-          return yield* failure("item_not_found");
-        }
-        let resolvedItem: CachedItem;
-        let observedStamp = before;
-        if (cached) {
-          resolvedItem = cached;
+      const before = yield* vaultStamp(dir);
+      if (before === null || caches.get(dir)?.stamp !== before) caches.delete(dir);
+      const cached = caches.get(dir)?.sessions.get(session)?.get(itemId);
+      const bytes = cached
+        ? null
+        : yield* invokeLocked(cli, ["get", "item", itemId], {
+            dataDirectory: dir,
+            onFailure: "locked",
+            session,
+          });
+      const record = bytes && (yield* parseRecord(bytes));
+      const collectionIds = cached?.collectionIds ?? (yield* providerIds(record?.collectionIds));
+      const folderId = cached ? cached.folderId : yield* optionalProviderId(record?.folderId);
+      const matchedCollection = collectionIds.some((id) => input.allowedCollectionIds.includes(id));
+      const matchedFolder = folderId !== null && input.allowedFolderIds.includes(folderId);
+      if (!matchedCollection && !matchedFolder) {
+        return yield* failure("item_not_found");
+      }
+      let resolvedItem: CachedItem;
+      let observedStamp: string | undefined;
+      if (cached) {
+        resolvedItem = cached;
+        observedStamp = before ?? undefined;
+      } else {
+        const kind = itemKind(record?.type);
+        if (kind === undefined) return yield* failure("item_not_found");
+        const raw =
+          kind === "login"
+            ? asRecord(record?.login)?.password
+            : kind === "note"
+              ? record?.notes
+              : asRecord(record?.sshKey)?.privateKey;
+        if (typeof raw !== "string" || raw.length === 0) return yield* failure("item_empty");
+        resolvedItem = { kind, value: Redacted.make(raw), collectionIds, folderId };
+        // `bw get item` legitimately updates data.json (account activity / org view events) on
+        // signed-in vaults, so bind the cache to the post-fetch stamp under `lockForDirectory`.
+        const after = yield* vaultStamp(dir);
+        if (after === null) {
+          caches.delete(dir);
         } else {
-          const kind = itemKind(record?.type);
-          if (kind === undefined) return yield* failure("item_not_found");
-          const raw =
-            kind === "login"
-              ? asRecord(record?.login)?.password
-              : kind === "note"
-                ? record?.notes
-                : asRecord(record?.sshKey)?.privateKey;
-          if (typeof raw !== "string" || raw.length === 0) return yield* failure("item_empty");
-          resolvedItem = { kind, value: Redacted.make(raw), collectionIds, folderId };
-          // A write during the fetch could be an external lock or sync. Discard and retry once
-          // so a stale pre-lock result is never returned or bound to the new file stamp.
-          const after = yield* vaultStamp(dir);
-          if (after === null || before !== after) {
-            caches.delete(dir);
-            if (attempt === 0) continue;
-            return yield* failure("cli_failed");
-          }
           observedStamp = after;
           if (bytes && bytes.byteLength <= MAX_CACHED_ITEM_BYTES) {
-            const cache = caches.get(dir) ?? {
-              stamp: after,
-              sessions: new WeakMap<BitwardenSession, Map<string, CachedItem>>(),
-            };
-            const items = cache.sessions.get(session) ?? new Map<string, CachedItem>();
+            const existing = caches.get(dir);
+            const sessions =
+              existing !== undefined && existing.stamp === before
+                ? existing.sessions
+                : new WeakMap<BitwardenSession, Map<string, CachedItem>>();
+            const items = sessions.get(session) ?? new Map<string, CachedItem>();
             if (items.size >= MAX_CACHED_ITEMS) items.delete(items.keys().next().value!);
             items.set(itemId, resolvedItem);
-            cache.sessions.set(session, items);
-            caches.set(dir, cache);
+            sessions.set(session, items);
+            caches.set(dir, { stamp: after, sessions });
           }
         }
-        const liveContainerIds = [
-          ...new Set([...collectionIds, ...(matchedFolder ? [folderId] : [])]),
-        ].toSorted();
-        return {
-          kind: resolvedItem.kind,
-          value: resolvedItem.value,
-          collectionIds: liveContainerIds,
-          vaultStamp: observedStamp,
-        };
       }
-      return yield* failure("cli_failed");
+      const liveContainerIds = [
+        ...new Set([...collectionIds, ...(matchedFolder ? [folderId] : [])]),
+      ].toSorted();
+      return {
+        kind: resolvedItem.kind,
+        value: resolvedItem.value,
+        collectionIds: liveContainerIds,
+        ...(observedStamp === undefined ? {} : { vaultStamp: observedStamp }),
+      };
     },
     (effect, _cli, _session, input) => lockForDirectory(input.dataDirectory).withPermits(1)(effect),
   );

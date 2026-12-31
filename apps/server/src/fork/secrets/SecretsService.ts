@@ -2081,9 +2081,10 @@ const make = Effect.gen(function* () {
         const executionId = yield* random.uuidV4();
         const stop = yield* Deferred.make<StopReason>();
         for (let attempt = 0; attempt < 2; attempt += 1) {
-          const observedStamps = new Map<string, string | null>();
+          // Track the latest observed stamp per account (sequential fetches can update data.json).
+          const observedStamps = new Map<string, string>();
           for (const entry of resolved.selected) {
-            if (entry.vaultStamp !== undefined && !observedStamps.has(entry.accountId)) {
+            if (typeof entry.vaultStamp === "string") {
               observedStamps.set(entry.accountId, entry.vaultStamp);
             }
           }

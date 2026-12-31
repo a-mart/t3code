@@ -468,6 +468,56 @@ describe("Bitwarden connection", () => {
   );
 
   it.live(
+    "caches multi-secret fetches when bw get item rewrites data.json and still invalidates on external change",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId, dataDirectory } = yield* signIn({
+          ...defaultVault(),
+          touchDataOnGet: true,
+        });
+        yield* secrets.setCollections({ accountId, collectionIds: [INFRA_COLLECTION_ID] });
+        yield* secrets.updateCollection({
+          accountId,
+          collectionId: INFRA_COLLECTION_ID,
+          grant: [projectA],
+        });
+        const gets = readInvocations(dataDirectory).pipe(
+          Effect.map((calls) => calls.filter(({ args }) => args.includes("get")).length),
+        );
+        // Cold multi-secret command: both `bw get item` calls rewrite data.json.
+        const first = yield* runAs(secrets, {
+          aliases: ["PROD_DB", "DEPLOY_TOKEN"],
+          command: 'printf "%s:%s" "${#PROD_DB}" "${#DEPLOY_TOKEN}"',
+        });
+        expect(first.exitCode).toBe(0);
+        expect(first.stdout).toBe(`${PROD_DB_PASSWORD.length}:${DEPLOY_TOKEN.length}`);
+        expect(yield* gets).toBe(2);
+        // Warm multi-secret command: both hit cache with zero extra `bw get item` spawns.
+        const second = yield* runAs(secrets, {
+          aliases: ["PROD_DB", "DEPLOY_TOKEN"],
+          command: 'printf "%s:%s" "${#PROD_DB}" "${#DEPLOY_TOKEN}"',
+        });
+        expect(second.exitCode).toBe(0);
+        expect(second.stdout).toBe(`${PROD_DB_PASSWORD.length}:${DEPLOY_TOKEN.length}`);
+        expect(yield* gets).toBe(2);
+        // External rewrite (e.g. external `bw lock`) still invalidates immediately.
+        const fileSystem = yield* FileSystem.FileSystem;
+        const dataPath = NodePath.join(dataDirectory, "data.json");
+        const raw = yield* fileSystem.readFileString(dataPath);
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        yield* fileSystem.writeFileString(dataPath, JSON.stringify({ ...parsed, session: null }));
+        const afterExternalLock = yield* runAs(secrets, {
+          aliases: ["PROD_DB"],
+          command: "true",
+        }).pipe(Effect.flip);
+        expect(afterExternalLock).toMatchObject({ reason: "locked" });
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live(
     "refuses membership resolved before a sync moved the item out of a granted collection",
     () =>
       Effect.gen(function* () {

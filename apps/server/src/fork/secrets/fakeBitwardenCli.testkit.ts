@@ -116,6 +116,9 @@ switch (args[0]) {
     requireUnlocked();
     const item = vault.items.find((candidate) => candidate.id === args[2]);
     if (!item) fail("Not found.");
+    if (vault.touchDataOnGet) {
+      write("data.json", { ...state, lastReadAt: (state.lastReadAt || 0) + 1 });
+    }
     out(item);
     break;
   }
@@ -174,6 +177,8 @@ export interface FakeVault {
   }>;
   readonly folders?: ReadonlyArray<{ readonly id: string; readonly name: string }>;
   readonly items: ReadonlyArray<FakeVaultItem>;
+  /** Simulates Bitwarden CLI updating data.json (activity / org view events) on `bw get item`. */
+  readonly touchDataOnGet?: boolean;
 }
 
 export interface FakeInvocation {
