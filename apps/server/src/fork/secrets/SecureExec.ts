@@ -260,20 +260,20 @@ const make = Effect.gen(function* () {
     home: string,
   ) {
     const shared = new Set([home, path.join(home, ".local")]);
-    const directories = new Set<string>();
-    for (const entry of (pathVariable ?? "").split(":")) {
-      if (!path.isAbsolute(entry)) continue;
-      const real = yield* fileSystem.realPath(entry).pipe(Effect.option);
-      if (Option.isNone(real) || !isWithin(real.value, home)) continue;
-      // nono refuses a folder grant naming a file, which would stop every command.
-      const info = yield* fileSystem.stat(real.value).pipe(Effect.option);
-      if (Option.isNone(info) || info.value.type !== "Directory") continue;
-      const parent = path.dirname(real.value);
-      directories.add(
-        path.basename(real.value) === "bin" && !shared.has(parent) ? parent : real.value,
-      );
-    }
-    return [...directories];
+    const directories = yield* Effect.forEach(
+      [...new Set((pathVariable ?? "").split(":").filter((entry) => path.isAbsolute(entry)))],
+      Effect.fnUntraced(function* (entry) {
+        const real = yield* fileSystem.realPath(entry).pipe(Effect.option);
+        if (Option.isNone(real) || !isWithin(real.value, home)) return null;
+        // nono refuses a folder grant naming a file, which would stop every command.
+        const info = yield* fileSystem.stat(real.value).pipe(Effect.option);
+        if (Option.isNone(info) || info.value.type !== "Directory") return null;
+        const parent = path.dirname(real.value);
+        return path.basename(real.value) === "bin" && !shared.has(parent) ? parent : real.value;
+      }),
+      { concurrency: 8 },
+    );
+    return [...new Set(directories.filter((dir) => dir !== null))];
   });
 
   const sandboxArguments = Effect.fn("SecureExec.sandboxArguments")(function* (options: {
@@ -285,19 +285,36 @@ const make = Effect.gen(function* () {
     // Compared as real paths, the way nono resolves what it grants.
     const real = (directory: string) =>
       fileSystem.realPath(directory).pipe(Effect.orElseSucceed(() => directory));
-    const home = yield* real(yield* HostProcess.HomeDirectory);
+    const [home, cwd, temp] = yield* Effect.all(
+      [real(yield* HostProcess.HomeDirectory), real(options.cwd), real(options.tempDirectory)],
+      { concurrency: "unbounded" },
+    );
     // nono refuses to grant a folder that holds its own state, such as the home folder itself.
     const nonoState = path.join(home, ".local", "state", "nono");
     const grantable = (directory: string) => !isWithin(nonoState, directory);
     // Resolved first: walking up from a symlinked workspace would find the link's repository.
-    const cwd = yield* real(options.cwd);
-    const repository = yield* Effect.forEach(yield* repositoryDirectories(cwd), real);
+    const [repository, tools, sshFiles] = yield* Effect.all(
+      [
+        repositoryDirectories(cwd).pipe(
+          Effect.flatMap((dirs) => Effect.forEach(dirs, real, { concurrency: 8 })),
+        ),
+        toolDirectories(options.pathVariable, home),
+        Effect.forEach(
+          SANDBOX_READABLE_SSH_FILES,
+          (name) => {
+            const file = path.join(home, ".ssh", name);
+            return fileSystem.exists(file).pipe(
+              Effect.orElseSucceed(() => false),
+              Effect.map((exists) => (exists ? file : null)),
+            );
+          },
+          { concurrency: "unbounded" },
+        ),
+      ],
+      { concurrency: "unbounded" },
+    );
     // The workspace is granted even when it isn't grantable, so nono's refusal reaches the agent.
-    const writable = new Set([
-      cwd,
-      ...repository.filter(grantable),
-      yield* real(options.tempDirectory),
-    ]);
+    const writable = new Set([cwd, ...repository.filter(grantable), temp]);
     // nono splits an --allow value at commas, so such a path would grant something else.
     if ([...writable].some((directory) => directory.includes(","))) {
       return yield* new SecureExecError({
@@ -307,12 +324,11 @@ const make = Effect.gen(function* () {
     }
     const args = ["wrap", "--silent", "--no-diagnostics"];
     for (const directory of writable) args.push("--allow", directory);
-    for (const directory of yield* toolDirectories(options.pathVariable, home)) {
+    for (const directory of tools) {
       if (grantable(directory)) args.push("--read", directory);
     }
-    for (const name of SANDBOX_READABLE_SSH_FILES) {
-      const file = path.join(home, ".ssh", name);
-      if (yield* fileSystem.exists(file).pipe(Effect.orElseSucceed(() => false))) {
+    for (const file of sshFiles) {
+      if (file !== null) {
         args.push("--read-file", file, "--bypass-protection", file);
       }
     }

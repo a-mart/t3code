@@ -24,12 +24,17 @@ import * as HttpClient from "effect/http/HttpClient";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect FileSystem timestamps lack nanosecond precision.
+import * as NodeFSP from "node:fs/promises";
+
 import * as ServerConfig from "../../config.ts";
 import * as ManagedBinary from "../managedBinary.ts";
 import { collectBounded } from "./boundedOutput.ts";
 import { DEFAULT_ACCOUNT_ID } from "./SecretsState.ts";
 
 const MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const MAX_CACHED_ITEMS = 64;
+const MAX_CACHED_ITEM_BYTES = 256 * 1024;
 const LOCAL_TIMEOUT = Duration.seconds(30);
 // Sign-in and sync talk to the Bitwarden server.
 const NETWORK_TIMEOUT = Duration.seconds(90);
@@ -134,6 +139,8 @@ export interface BitwardenSecret {
   readonly value: Redacted.Redacted<string>;
   /** Live collection ids from `bw get item`, used to verify inherited grants against fresh membership. */
   readonly collectionIds?: ReadonlyArray<string>;
+  /** Observed `data.json` stamp when this secret was fetched or read from cache. */
+  readonly vaultStamp?: string | null;
 }
 
 export type BitwardenSession = Redacted.Redacted<string>;
@@ -207,6 +214,8 @@ export class BitwardenCli extends Context.Service<
       },
       dataDirectory: string,
     ) => Effect.Effect<ReadonlyArray<BitwardenItem>, ForkSecretsError>;
+    /** Current file stamp for an account's `data.json`, used to detect external lock or sync. */
+    readonly vaultStamp: (dataDirectory: string) => Effect.Effect<string | null>;
     readonly getSecret: (
       cli: BitwardenExecutable,
       session: BitwardenSession,
@@ -318,6 +327,32 @@ const make = Effect.gen(function* () {
     null;
   // One `bw` at a time per data directory: concurrent runs race on that account's data.json.
   const directoryLocks = new Map<string, Semaphore.Semaphore>();
+  type CachedItem = {
+    readonly kind: ForkSecretKind;
+    readonly value: Redacted.Redacted<string>;
+    readonly collectionIds: ReadonlyArray<string>;
+    readonly folderId: string | null;
+  };
+  const caches = new Map<
+    string,
+    {
+      readonly stamp: string;
+      readonly sessions: WeakMap<BitwardenSession, Map<string, CachedItem>>;
+    }
+  >();
+  const vaultStamp = (directory: string) =>
+    Effect.tryPromise({
+      try: async () => {
+        const file = path.join(directory, "data.json");
+        await NodeFSP.access(file, NodeFSP.constants.R_OK);
+        const info = await NodeFSP.stat(file, { bigint: true });
+        return info.isFile()
+          ? [info.dev, info.ino, info.size, info.mtimeNs, info.ctimeNs].join(":")
+          : null;
+      },
+      catch: () => failure("cli_failed"),
+    }).pipe(Effect.orElseSucceed(() => null));
+
   const probeLock = yield* Semaphore.make(1);
   const versions = yield* Ref.make(
     new Map<string, { readonly identity: string; readonly version: string }>(),
@@ -349,8 +384,8 @@ const make = Effect.gen(function* () {
           : null;
     if (dir === null) return Effect.void;
     return lockForDirectory(dir).withPermits(1)(
-      fileSystem.remove(dir, { recursive: true, force: true }).pipe(
-        Effect.andThen(Effect.sync(() => void directoryLocks.delete(dir))),
+      Effect.sync(() => caches.delete(dir)).pipe(
+        Effect.andThen(fileSystem.remove(dir, { recursive: true, force: true })),
         Effect.mapError(() => failure("persist_failed")),
       ),
     );
@@ -414,7 +449,7 @@ const make = Effect.gen(function* () {
       ),
     );
 
-  const invoke = Effect.fn("BitwardenCli.invoke")(function* (
+  const invokeLocked = Effect.fn("BitwardenCli.invokeLocked")(function* (
     cli: BitwardenExecutable,
     args: ReadonlyArray<string>,
     options: {
@@ -426,26 +461,31 @@ const make = Effect.gen(function* () {
       readonly timeout?: Duration.Duration;
     },
   ) {
-    return yield* lockForDirectory(options.dataDirectory).withPermits(1)(
-      Effect.gen(function* () {
-        yield* ensureDataDirectory(options.dataDirectory);
-        const env = yield* environment(options.dataDirectory, {
-          ...(options.session ? { BW_SESSION: Redacted.value(options.session) } : {}),
-          ...options.env,
-        });
-        const result = yield* spawnCollect(
-          cli.path,
-          ["--nointeraction", ...args],
-          env,
-          options.timeout ?? LOCAL_TIMEOUT,
-          options.stdin,
-        );
-        if (result.stdout.overflow) return yield* failure("bad_response");
-        if (result.exitCode !== 0) return yield* failure(options.onFailure);
-        return result.stdout.bytes;
-      }),
+    if (args[0] !== "get" && args[0] !== "status" && args[0] !== "list") {
+      caches.delete(options.dataDirectory);
+    }
+    yield* ensureDataDirectory(options.dataDirectory);
+    const env = yield* environment(options.dataDirectory, {
+      ...(options.session ? { BW_SESSION: Redacted.value(options.session) } : {}),
+      ...options.env,
+    });
+    const result = yield* spawnCollect(
+      cli.path,
+      ["--nointeraction", ...args],
+      env,
+      options.timeout ?? LOCAL_TIMEOUT,
+      options.stdin,
     );
+    if (result.stdout.overflow) return yield* failure("bad_response");
+    if (result.exitCode !== 0) {
+      if (options.onFailure === "locked") caches.delete(options.dataDirectory);
+      return yield* failure(options.onFailure);
+    }
+    return result.stdout.bytes;
   });
+
+  const invoke = (...args: Parameters<typeof invokeLocked>) =>
+    lockForDirectory(args[2].dataDirectory).withPermits(1)(invokeLocked(...args));
 
   const probeVersion = Effect.fn("BitwardenCli.probeVersion")(
     function* (executable: string) {
@@ -621,34 +661,77 @@ const make = Effect.gen(function* () {
   const getSecret: BitwardenCli["Service"]["getSecret"] = Effect.fn("BitwardenCli.getSecret")(
     function* (cli, session, input) {
       if (!ID_PATTERN.test(input.itemId)) return yield* failure("item_not_found");
-      const record = yield* parseRecord(
-        yield* invoke(cli, ["get", "item", input.itemId], {
-          dataDirectory: input.dataDirectory,
-          onFailure: "locked",
-          session,
-        }),
-      );
-      const collectionIds = yield* providerIds(record.collectionIds);
-      const folderId = yield* optionalProviderId(record.folderId);
-      const matchedCollection = collectionIds.some((id) => input.allowedCollectionIds.includes(id));
-      const matchedFolder = folderId !== null && input.allowedFolderIds.includes(folderId);
-      if (!matchedCollection && !matchedFolder) {
-        return yield* failure("item_not_found");
+      const { dataDirectory: dir, itemId } = input;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        const before = yield* vaultStamp(dir);
+        if (caches.get(dir)?.stamp !== before) caches.delete(dir);
+        const cached = caches.get(dir)?.sessions.get(session)?.get(itemId);
+        const bytes = cached
+          ? null
+          : yield* invokeLocked(cli, ["get", "item", itemId], {
+              dataDirectory: dir,
+              onFailure: "locked",
+              session,
+            });
+        const record = bytes && (yield* parseRecord(bytes));
+        const collectionIds = cached?.collectionIds ?? (yield* providerIds(record?.collectionIds));
+        const folderId = cached ? cached.folderId : yield* optionalProviderId(record?.folderId);
+        const matchedCollection = collectionIds.some((id) =>
+          input.allowedCollectionIds.includes(id),
+        );
+        const matchedFolder = folderId !== null && input.allowedFolderIds.includes(folderId);
+        if (!matchedCollection && !matchedFolder) {
+          return yield* failure("item_not_found");
+        }
+        let resolvedItem: CachedItem;
+        let observedStamp = before;
+        if (cached) {
+          resolvedItem = cached;
+        } else {
+          const kind = itemKind(record?.type);
+          if (kind === undefined) return yield* failure("item_not_found");
+          const raw =
+            kind === "login"
+              ? asRecord(record?.login)?.password
+              : kind === "note"
+                ? record?.notes
+                : asRecord(record?.sshKey)?.privateKey;
+          if (typeof raw !== "string" || raw.length === 0) return yield* failure("item_empty");
+          resolvedItem = { kind, value: Redacted.make(raw), collectionIds, folderId };
+          // A write during the fetch could be an external lock or sync. Discard and retry once
+          // so a stale pre-lock result is never returned or bound to the new file stamp.
+          const after = yield* vaultStamp(dir);
+          if (after === null || before !== after) {
+            caches.delete(dir);
+            if (attempt === 0) continue;
+            return yield* failure("cli_failed");
+          }
+          observedStamp = after;
+          if (bytes && bytes.byteLength <= MAX_CACHED_ITEM_BYTES) {
+            const cache = caches.get(dir) ?? {
+              stamp: after,
+              sessions: new WeakMap<BitwardenSession, Map<string, CachedItem>>(),
+            };
+            const items = cache.sessions.get(session) ?? new Map<string, CachedItem>();
+            if (items.size >= MAX_CACHED_ITEMS) items.delete(items.keys().next().value!);
+            items.set(itemId, resolvedItem);
+            cache.sessions.set(session, items);
+            caches.set(dir, cache);
+          }
+        }
+        const liveContainerIds = [
+          ...new Set([...collectionIds, ...(matchedFolder ? [folderId] : [])]),
+        ].toSorted();
+        return {
+          kind: resolvedItem.kind,
+          value: resolvedItem.value,
+          collectionIds: liveContainerIds,
+          vaultStamp: observedStamp,
+        };
       }
-      const kind = itemKind(record.type);
-      if (kind === undefined) return yield* failure("item_not_found");
-      const raw =
-        kind === "login"
-          ? asRecord(record.login)?.password
-          : kind === "note"
-            ? record.notes
-            : asRecord(record.sshKey)?.privateKey;
-      if (typeof raw !== "string" || raw.length === 0) return yield* failure("item_empty");
-      const liveContainerIds = [
-        ...new Set([...collectionIds, ...(matchedFolder ? [folderId] : [])]),
-      ].toSorted();
-      return { kind, value: Redacted.make(raw), collectionIds: liveContainerIds };
+      return yield* failure("cli_failed");
     },
+    (effect, _cli, _session, input) => lockForDirectory(input.dataDirectory).withPermits(1)(effect),
   );
 
   const install: BitwardenCli["Service"]["install"] = Effect.gen(function* () {
@@ -758,6 +841,7 @@ const make = Effect.gen(function* () {
       );
     }),
     listItems,
+    vaultStamp,
     getSecret,
     createItem: Effect.fn("BitwardenCli.createItem")(function* (cli, session, input) {
       const value = Redacted.value(input.value);

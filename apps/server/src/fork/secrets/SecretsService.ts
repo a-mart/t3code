@@ -439,6 +439,7 @@ interface AccountRuntime {
   readonly session: Session | null;
   /** Changes whenever the session does, so values resolved under an older session are refused. */
   readonly epoch: number;
+  readonly vaultGeneration: number;
   readonly account: AccountCheck | null;
   readonly availableCollections: ReadonlyArray<ForkSecretsCollection>;
 }
@@ -446,6 +447,7 @@ interface AccountRuntime {
 const EMPTY_RUNTIME: AccountRuntime = {
   session: null,
   epoch: 0,
+  vaultGeneration: 0,
   account: null,
   availableCollections: [],
 };
@@ -458,6 +460,8 @@ interface ServiceState {
 interface ResolvedSecretItem {
   readonly accountId: string;
   readonly item: ForkSecretItem;
+  readonly vaultGeneration: number;
+  readonly vaultStamp?: string | null;
   readonly liveCollectionIds?: ReadonlyArray<string>;
 }
 
@@ -1059,6 +1063,7 @@ const make = Effect.gen(function* () {
       file,
       runtimes: withRuntime(current, accountId, {
         ...prevRuntime,
+        vaultGeneration: prevRuntime.vaultGeneration + 1,
         availableCollections: vault.available,
       }),
     };
@@ -1293,6 +1298,7 @@ const make = Effect.gen(function* () {
             runtimes: withRuntime(current, accountId, {
               session: null,
               epoch: runtime.epoch + 1,
+              vaultGeneration: runtime.vaultGeneration,
               account:
                 accountState === "locked" && runtime.account !== null
                   ? { ...runtime.account, state: "locked", checkedAt: now }
@@ -1321,6 +1327,7 @@ const make = Effect.gen(function* () {
         nextRuntimes.set(record.id, {
           session: null,
           epoch: runtime.epoch + 1,
+          vaultGeneration: runtime.vaultGeneration,
           account: null,
           availableCollections: [],
         });
@@ -1882,6 +1889,7 @@ const make = Effect.gen(function* () {
           runtimes: withRuntime(current, accountId, {
             session: null,
             epoch: runtime.epoch + 1,
+            vaultGeneration: runtime.vaultGeneration,
             account: null,
             availableCollections: [],
           }),
@@ -2009,6 +2017,8 @@ const make = Effect.gen(function* () {
             entry: {
               accountId: match.account.id,
               item: match.item,
+              vaultGeneration: match.runtime.vaultGeneration,
+              ...(secret.vaultStamp === undefined ? {} : { vaultStamp: secret.vaultStamp }),
               ...(secret.collectionIds === undefined
                 ? {}
                 : { liveCollectionIds: secret.collectionIds }),
@@ -2062,54 +2072,103 @@ const make = Effect.gen(function* () {
 
   const admitAndRun = Effect.fn("SecretsService.admitAndRun")(function* <E>(
     input: SecureCommandInput<E>,
-    resolved: ResolvedSecrets,
+    initialResolved: ResolvedSecrets,
+    reresolve?: Effect.Effect<ResolvedSecrets, SecureCommandError>,
   ): Effect.fn.Return<CommandRun, SecureCommandError | E> {
     return yield* commandPermits.withPermits(1)(
       Effect.gen(function* () {
+        let resolved = initialResolved;
         const executionId = yield* random.uuidV4();
         const stop = yield* Deferred.make<StopReason>();
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          const observedStamps = new Map<string, string | null>();
+          for (const entry of resolved.selected) {
+            if (entry.vaultStamp !== undefined && !observedStamps.has(entry.accountId)) {
+              observedStamps.set(entry.accountId, entry.vaultStamp);
+            }
+          }
+          let stampChanged = false;
+          for (const [accountId, expectedStamp] of observedStamps) {
+            const latestStamp = yield* cli.vaultStamp(cli.dataDirectoryForAccount(accountId));
+            if (latestStamp !== expectedStamp) {
+              stampChanged = true;
+              break;
+            }
+          }
+          if (stampChanged) {
+            if (attempt === 0 && reresolve !== undefined) {
+              resolved = yield* reresolve;
+              continue;
+            }
+            return yield* commandFailure("cli_failed");
+          }
+          const touchedAccountIds = new Set(resolved.epochs.keys());
+          const admitted = yield* SynchronizedRef.modifyEffect(state, (current) =>
+            Effect.gen(function* () {
+              for (const [accountId, expectedEpoch] of resolved.epochs) {
+                const runtime = runtimeOf(current, accountId);
+                if (runtime.session === null || runtime.epoch !== expectedEpoch) {
+                  return yield* commandFailure("locked");
+                }
+              }
+              for (const {
+                accountId,
+                item,
+                liveCollectionIds,
+                vaultGeneration,
+              } of resolved.selected) {
+                if (runtimeOf(current, accountId).vaultGeneration !== vaultGeneration) {
+                  if (attempt === 0 && reresolve !== undefined) {
+                    return ["stale" as const, current] as const;
+                  }
+                  return yield* commandFailure("not_granted", item.alias);
+                }
+                const account = current.file.accounts.find(
+                  (candidate) => candidate.id === accountId,
+                );
+                const latest = account?.items.find((candidate) => candidate.itemId === item.itemId);
+                const checkedItem =
+                  latest === undefined || liveCollectionIds === undefined
+                    ? latest
+                    : { ...latest, collectionIds: liveCollectionIds };
+                if (
+                  account === undefined ||
+                  checkedItem === undefined ||
+                  !forkSecretEffectiveGrantIncludes(
+                    checkedItem,
+                    account.collections,
+                    input.projectId,
+                  )
+                ) {
+                  return yield* commandFailure("not_granted", item.alias);
+                }
+              }
+              yield* input.authorize;
+              executions.set(executionId, {
+                projectId: input.projectId,
+                itemIds: new Set(
+                  resolved.selected.map(({ accountId, item }) => itemKey(accountId, item.itemId)),
+                ),
+                accountIds: touchedAccountIds,
+                usesVault: touchedAccountIds.size > 0,
+                stop,
+              });
+              return ["admitted" as const, current] as const;
+            }),
+          );
+          if (admitted === "stale" && reresolve !== undefined) {
+            resolved = yield* reresolve;
+            continue;
+          }
+          break;
+        }
         const touchedAccountIds = new Set(resolved.epochs.keys());
-        yield* SynchronizedRef.updateEffect(state, (current) =>
-          Effect.gen(function* () {
-            for (const [accountId, expectedEpoch] of resolved.epochs) {
-              const runtime = runtimeOf(current, accountId);
-              if (runtime.session === null || runtime.epoch !== expectedEpoch) {
-                return yield* commandFailure("locked");
-              }
-            }
-            for (const { accountId, item, liveCollectionIds } of resolved.selected) {
-              const account = current.file.accounts.find((candidate) => candidate.id === accountId);
-              const latest = account?.items.find((candidate) => candidate.itemId === item.itemId);
-              const checkedItem =
-                latest === undefined || liveCollectionIds === undefined
-                  ? latest
-                  : { ...latest, collectionIds: liveCollectionIds };
-              if (
-                account === undefined ||
-                checkedItem === undefined ||
-                !forkSecretEffectiveGrantIncludes(checkedItem, account.collections, input.projectId)
-              ) {
-                return yield* commandFailure("not_granted", item.alias);
-              }
-            }
-            yield* input.authorize;
-            executions.set(executionId, {
-              projectId: input.projectId,
-              itemIds: new Set(
-                resolved.selected.map(({ accountId, item }) => itemKey(accountId, item.itemId)),
-              ),
-              accountIds: touchedAccountIds,
-              usesVault: touchedAccountIds.size > 0,
-              stop,
-            });
-            return current;
-          }),
-        );
         const execution = Effect.gen(function* () {
           const sandboxed = !containerized && (yield* SynchronizedRef.get(state)).file.sandbox;
           const sandbox = sandboxed ? yield* nono.find : null;
           if (sandboxed && sandbox === null) return yield* commandFailure("sandbox_unavailable");
-          if (containerized && (yield* docker.status(false)).state !== "ready") {
+          // Check readiness before consuming a one-use reference. Other commands can try a warm exec directly.
+          if (containerized && input.oneOff && (yield* docker.status(false)).state !== "ready") {
             return yield* commandFailure("runner_unavailable");
           }
           const dropped =
@@ -2210,8 +2269,9 @@ const make = Effect.gen(function* () {
     const oneOffNames = input.oneOff?.names ?? [];
     if (input.aliases.length + oneOffNames.length === 0) return yield* commandFailure("no_secrets");
     yield* checkNames(input.aliases, oneOffNames);
-    const resolved = yield* resolveAliases(input.projectId, input.aliases);
-    const { output, redactor } = yield* admitAndRun(input, resolved);
+    const resolve = resolveAliases(input.projectId, input.aliases);
+    const resolved = yield* resolve;
+    const { output, redactor } = yield* admitAndRun(input, resolved, resolve);
     const stdout = presentStream(output.stdout, redactor);
     const stderr = presentStream(output.stderr, redactor);
     return {
@@ -2251,13 +2311,18 @@ const make = Effect.gen(function* () {
     readonly stillLive: Effect.Effect<boolean>;
   }) {
     yield* checkNames(input.aliases, []);
-    const resolved = yield* resolveAliases(input.projectId, input.aliases);
-    const epochs = new Map(resolved.epochs);
-    const existingEpoch = epochs.get(input.destinationAccountId);
-    if (existingEpoch !== undefined && existingEpoch !== input.destinationEpoch) {
-      return yield* commandFailure("save_interrupted");
-    }
-    epochs.set(input.destinationAccountId, input.destinationEpoch);
+    const resolveWithDestination = resolveAliases(input.projectId, input.aliases).pipe(
+      Effect.flatMap((resolved) => {
+        const epochs = new Map(resolved.epochs);
+        const existingEpoch = epochs.get(input.destinationAccountId);
+        if (existingEpoch !== undefined && existingEpoch !== input.destinationEpoch) {
+          return Effect.fail(commandFailure("save_interrupted"));
+        }
+        epochs.set(input.destinationAccountId, input.destinationEpoch);
+        return Effect.succeed({ ...resolved, epochs } satisfies ResolvedSecrets);
+      }),
+    );
+    const resolved = yield* resolveWithDestination;
     const run = yield* admitAndRun(
       {
         projectId: input.projectId,
@@ -2270,7 +2335,8 @@ const make = Effect.gen(function* () {
         authorize: input.authorize,
         stillLive: input.stillLive,
       },
-      { ...resolved, epochs },
+      resolved,
+      resolveWithDestination,
     );
     const stdout = run.output.stdout.overflow ? null : decodeUtf8(run.output.stdout.bytes);
     const value = stdout?.replace(/\r?\n$/, "") ?? null;

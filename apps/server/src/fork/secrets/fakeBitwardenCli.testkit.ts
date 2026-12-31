@@ -31,7 +31,7 @@ const read = (name, fallback) => {
 };
 const write = (name, value) => fs.writeFileSync(path.join(dataDir, name), JSON.stringify(value));
 const vault = read("fake-vault.json", null);
-const state = read("fake-state.json", { loggedIn: false, serverUrl: "https://vault.bitwarden.com", session: null, syncs: 0 });
+const state = read("data.json", { loggedIn: false, serverUrl: "https://vault.bitwarden.com", session: null, syncs: 0 });
 fs.appendFileSync(path.join(dataDir, "invocations.jsonl"), JSON.stringify({
   args: argv,
   session: process.env.BW_SESSION === undefined ? null : process.env.BW_SESSION === state.session ? "valid" : "other",
@@ -59,14 +59,14 @@ switch (args[0]) {
     break;
   case "config":
     if (state.loggedIn) fail("Logout required before server config update.");
-    write("fake-state.json", { ...state, serverUrl: args[2] });
+    write("data.json", { ...state, serverUrl: args[2] });
     out("Saved setting config.");
     break;
   case "login": {
     // Stands in for a sign-in a person completes at bw's prompts, which ends unlocked.
     if (state.loggedIn) fail("You are already logged in as " + vault.email + ".");
     const session = crypto.randomBytes(32).toString("base64");
-    write("fake-state.json", { ...state, loggedIn: true, session });
+    write("data.json", { ...state, loggedIn: true, session });
     out("You are logged in! export BW_SESSION=" + session);
     break;
   }
@@ -75,22 +75,22 @@ switch (args[0]) {
     const variable = args[args.indexOf("--passwordenv") + 1];
     if (process.env[variable] !== vault.password) fail("Invalid master password.");
     const session = crypto.randomBytes(32).toString("base64");
-    write("fake-state.json", { ...state, session });
+    write("data.json", { ...state, session });
     out(args.includes("--raw") ? session : "export BW_SESSION=" + session);
     break;
   }
   case "lock":
-    write("fake-state.json", { ...state, session: null });
+    write("data.json", { ...state, session: null });
     out("Your vault is locked.");
     break;
   case "logout":
     if (!state.loggedIn) fail("You are not logged in.");
-    write("fake-state.json", { ...state, loggedIn: false, session: null });
+    write("data.json", { ...state, loggedIn: false, session: null });
     out("You have logged out.");
     break;
   case "sync":
     requireUnlocked();
-    write("fake-state.json", { ...state, syncs: state.syncs + 1 });
+    write("data.json", { ...state, syncs: state.syncs + 1 });
     out("Syncing complete.");
     break;
   case "list":
@@ -254,6 +254,9 @@ export const writeFakeVault = Effect.fn("writeFakeVault")(function* (
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   yield* fileSystem.writeFileString(path.join(dataDirectory, "fake-vault.json"), encodeJson(vault));
+  // The real CLI stores both its session and its local vault in data.json.
+  const state = path.join(dataDirectory, "data.json");
+  if (yield* fileSystem.exists(state)) yield* fileSystem.writeFileString(state, " ", { flag: "a" });
 });
 
 export const readFakeVault = Effect.fn("readFakeVault")(function* (dataDirectory: string) {

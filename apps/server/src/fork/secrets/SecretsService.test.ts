@@ -20,6 +20,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Redacted from "effect/Redacted";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import * as HttpClient from "effect/http/HttpClient";
@@ -127,7 +128,7 @@ const layerReal = SecretsService.layer.pipe(
   ),
 );
 
-type PausableOperation = "status" | "configServer" | "listCollections" | "listItems";
+type PausableOperation = "getSecret" | "status" | "configServer" | "listCollections" | "listItems";
 
 /** Holds the next call to one `bw` operation until the test releases it. */
 class CliPause extends Context.Service<
@@ -160,6 +161,8 @@ const layerPausableCli = Layer.effectContext(
       BitwardenCli.BitwardenCli,
       BitwardenCli.BitwardenCli.of({
         ...real,
+        getSecret: (...args) =>
+          real.getSecret(...args).pipe(Effect.tap(() => pausable("getSecret", Effect.void))),
         status: (cli, session, dir) => pausable("status", real.status(cli, session, dir)),
         configServer: (cli, serverUrl, dir) =>
           pausable("configServer", real.configServer(cli, serverUrl, dir)),
@@ -403,6 +406,105 @@ const runAs = (
   });
 
 describe("Bitwarden connection", () => {
+  it.live(
+    "only caches authorized gets for one session and rechecks raw folder and collection membership",
+    () =>
+      Effect.gen(function* () {
+        const vault = defaultVault();
+        const folder = BILLING_COLLECTION_ID;
+        const { secrets, cliPath, dataDirectory } = yield* setup({
+          ...vault,
+          items: vault.items.map((item) => ({ ...item, folderId: folder })),
+        });
+        yield* signInFromTerminal(secrets);
+        const cli = yield* BitwardenCli.BitwardenCli;
+        const resolved = yield* cli.resolve(cliPath);
+        assert(resolved._tag === "Found");
+        const executable = resolved.executable;
+        const key = yield* cli.unlock(executable, Redacted.make(vault.password), dataDirectory);
+        const gets = readInvocations(dataDirectory).pipe(
+          Effect.map((calls) => calls.filter(({ args }) => args.includes("get")).length),
+        );
+        const get = (allowedCollectionIds: string[], allowedFolderIds: string[], session = key) =>
+          cli.getSecret(executable, session, {
+            dataDirectory,
+            itemId: PROD_DB_ITEM_ID,
+            allowedCollectionIds,
+            allowedFolderIds,
+          });
+        yield* cli.listItems(
+          executable,
+          key,
+          { collectionIds: [INFRA_COLLECTION_ID], folderIds: [] },
+          dataDirectory,
+        );
+        expect((yield* get([], []).pipe(Effect.flip)).reason).toBe("item_not_found");
+        expect((yield* get([], [folder])).collectionIds).toEqual([INFRA_COLLECTION_ID, folder]);
+        expect((yield* get([INFRA_COLLECTION_ID], [])).collectionIds).toEqual([
+          INFRA_COLLECTION_ID,
+        ]);
+        expect((yield* get([folder], [INFRA_COLLECTION_ID]).pipe(Effect.flip)).reason).toBe(
+          "item_not_found",
+        );
+        expect(yield* gets).toBe(2);
+        yield* get([], [folder], Redacted.make(Redacted.value(key)));
+        expect(yield* gets).toBe(3);
+        yield* writeFakeVault(dataDirectory, vault);
+        expect((yield* get([], [folder]).pipe(Effect.flip)).reason).toBe("item_not_found");
+        expect(yield* gets).toBe(4);
+        yield* get([INFRA_COLLECTION_ID], []);
+        yield* cli.lock(executable, key, dataDirectory);
+        expect((yield* get([INFRA_COLLECTION_ID], []).pipe(Effect.flip)).reason).toBe("locked");
+        const next = yield* cli.unlock(executable, Redacted.make(vault.password), dataDirectory);
+        yield* get([INFRA_COLLECTION_ID], [], next);
+        yield* (yield* FileSystem.FileSystem).remove(NodePath.join(dataDirectory, "data.json"));
+        expect((yield* get([INFRA_COLLECTION_ID], [], next).pipe(Effect.flip)).reason).toBe(
+          "locked",
+        );
+      }).pipe(
+        Effect.provide(layerReal),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
+  it.live(
+    "refuses membership resolved before a sync moved the item out of a granted collection",
+    () =>
+      Effect.gen(function* () {
+        const { secrets, accountId, dataDirectory, vault } = yield* signIn();
+        yield* secrets.setCollections({
+          accountId,
+          collectionIds: [INFRA_COLLECTION_ID, BILLING_COLLECTION_ID],
+        });
+        yield* secrets.updateCollection({
+          accountId,
+          collectionId: INFRA_COLLECTION_ID,
+          grant: [projectA],
+        });
+        const pause = yield* CliPause;
+        yield* pause.arm("getSecret");
+        const running = yield* runAs(secrets, { aliases: ["PROD_DB"], command: "true" }).pipe(
+          Effect.flip,
+          Effect.forkChild,
+        );
+        yield* pause.reached;
+        yield* writeFakeVault(dataDirectory, {
+          ...vault,
+          items: vault.items.map((item) =>
+            item.id === PROD_DB_ITEM_ID
+              ? { ...item, collectionIds: [BILLING_COLLECTION_ID] }
+              : item,
+          ),
+        });
+        yield* secrets.sync({ accountId });
+        yield* pause.release;
+        expect(yield* Fiber.join(running)).toMatchObject({ reason: "not_granted" });
+      }).pipe(
+        Effect.provide(layerPausable),
+        Effect.provideService(HostProcess.Environment, hostEnvironment),
+      ),
+  );
+
   it.live("signs in with the shown command and keeps the password out of arguments", () =>
     Effect.gen(function* () {
       const { account, dataDirectory, vault } = yield* signIn();
@@ -1852,6 +1954,7 @@ describe("Windows hosts", () => {
           Layer.succeed(HostProcess.Platform, "win32"),
           Layer.succeed(HostProcess.Environment, { PATH: bin, DOCKER_CONFIG: engine }),
           Layer.succeed(HostProcess.HomeDirectory, root),
+          Layer.succeed(DockerRunner.TestPipe, () => path.join(engine, "engine.sock")),
           Layer.succeed(DockerRunner.GuestLayoutOverride, {
             executions: path.join(guest, "executions"),
             temp: path.join(guest, "tmp"),

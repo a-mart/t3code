@@ -1,6 +1,6 @@
 import { describe, expect, it } from "@effect/vitest";
 
-import { REPEATED_NOTICE, makeRedactor, withheldNotice } from "./Redactor.ts";
+import { REPEATED_NOTICE, makeExactRedactor, makeRedactor, withheldNotice } from "./Redactor.ts";
 
 const SECRET = "pR0d-db_Pa55w0rd!xK7#Lq2";
 const bytes = (text: string) => new TextEncoder().encode(text);
@@ -163,6 +163,78 @@ describe("makeRedactor", () => {
   it("leaves output without secrets untouched", () => {
     const result = redact([{ label: "PROD_DB", value: SECRET }], bytes("ünïcode ✓ output\n"));
     expect(result).toEqual({ text: "ünïcode ✓ output\n", redacted: false });
+  });
+
+  it("agrees with exact matching across randomized byte streams, escapes and overlaps", () => {
+    let seed = 0x48acf91;
+    const random = (max: number) => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return Math.floor((seed / 0x100000000) * max);
+    };
+    const noise = (size: number) => Buffer.from(Array.from({ length: size }, () => random(256)));
+    for (let trial = 0; trial < 600; trial++) {
+      const ascii = noise(6 + random(52)).toString("base64url");
+      const value = trial % 2 ? ascii : ascii + 'é🗝\t/\\"';
+      const pin = "4937621".slice(0, 1 + random(7));
+      const secrets = [
+        { label: "first", value },
+        { label: "overlap", value: ascii.slice(0, 8 + random(ascii.length - 7)) },
+        { label: "second", value: noise(18).toString("hex") },
+        ...(trial % 3 === 0 ? [{ label: "pin", value: pin }] : []),
+      ];
+      const fast = makeRedactor(secrets)!;
+      const exact = makeExactRedactor(secrets)!;
+      const target = trial % 3 === 0 && random(2) ? pin : value;
+      const wrapped = Buffer.from(target)
+        .toString("base64")
+        .match(/.{1,5}/g)!
+        .join("\r\n \t");
+      const variants = [
+        target,
+        JSON.stringify(target),
+        target
+          .split("")
+          .map((ch) => "\\u" + ch.charCodeAt(0).toString(16).padStart(4, "0"))
+          .join(""),
+        Buffer.from(target).toString("hex").replace(/../g, "%$&"),
+        wrapped,
+        JSON.stringify(wrapped),
+        encodeURIComponent(wrapped),
+        Buffer.from(target).toString("hex").toUpperCase(),
+        Buffer.from("x" + target).toString("base64url"),
+        target + secrets[2]!.value,
+        "no match",
+        "\\ud800%zz\\uDFFF%00\\n",
+      ];
+      const output = Buffer.concat([
+        noise(1024 + random(512)),
+        Buffer.from([0xff]),
+        Buffer.from(variants[random(variants.length)]!),
+        noise(random(256)),
+      ]);
+      expect(fast.redact(output), "trial " + trial).toEqual(exact.redact(output));
+    }
+  });
+
+  it("catches prefilter boundary matches at offset 0, final byte, and >8 suffix collisions", () => {
+    const pad = "a".repeat(1200);
+    // Offset 0 match in >= 1024-byte payload
+    expect(redact([{ label: "PROD_DB", value: SECRET }], bytes(`${SECRET}${pad}`)).text).toBe(
+      `[redacted:PROD_DB]${pad}`,
+    );
+    // Final-byte match in >= 1024-byte payload
+    expect(redact([{ label: "PROD_DB", value: SECRET }], bytes(`${pad}${SECRET}`)).text).toBe(
+      `${pad}[redacted:PROD_DB]`,
+    );
+    // >8 distinct secrets sharing the same 3-byte prefix/suffix (triggers bucket.length > 8 bailout)
+    const collided = Array.from({ length: 12 }, (_, index) => ({
+      label: `C_${index}`,
+      value: `X9q${index.toString(36).padStart(2, "0")}Km7zP2!end`,
+    }));
+    const target = collided[11]!;
+    expect(redact(collided, bytes(`${pad} ${target.value} ${pad}`)).text).toBe(
+      `${pad} [redacted:${target.label}] ${pad}`,
+    );
   });
 
   it("refuses values too large to match within its budget", () => {

@@ -105,25 +105,39 @@ const outputView = (text: string): View => ({
   end: (index) => index + 1,
 });
 
-/** Builds a view of `source`; each pushed byte stands for source bytes `first` through `last`. */
-const viewBuilder = (source: View) => {
+/** Both passes use the same decoders. Only exact matching needs original offsets. */
+const viewBuilder = (source: View, mapped: boolean) => {
   const capacity = source.text.length;
-  const bytes = new Uint8Array(capacity);
-  const from = new Uint32Array(capacity);
-  const to = new Uint32Array(capacity);
+  const bytes = Buffer.allocUnsafe(capacity);
+  const from = mapped ? new Uint32Array(capacity) : null;
+  const to = mapped ? new Uint32Array(capacity) : null;
   let length = 0;
-  return {
-    push: (byte: number, first: number, last: number) => {
-      bytes[length] = byte;
+  const push = (byte: number, first: number, last: number) => {
+    bytes[length] = byte;
+    if (from && to) {
       from[length] = source.start(first);
       to[length] = source.end(last);
-      length += 1;
+    }
+    length += 1;
+  };
+  const copy = (start: number, end: number) => {
+    if (start >= end) return;
+    if (!mapped) {
+      length += bytes.write(source.text.slice(start, end), length, "latin1");
+      return;
+    }
+    for (let i = start; i < end; i++) push(source.text.charCodeAt(i), i, i);
+  };
+  return {
+    push,
+    copy,
+    done: (start: number): View => {
+      copy(start, capacity);
+      const text = bytes.toString("latin1", 0, length);
+      return from && to
+        ? { text, start: (index) => from[index]!, end: (index) => to[index]! }
+        : outputView(text);
     },
-    done: (): View => ({
-      text: Buffer.from(bytes.buffer, 0, length).toString("latin1"),
-      start: (index) => from[index]!,
-      end: (index) => to[index]!,
-    }),
   };
 };
 
@@ -148,26 +162,20 @@ const lineBreakEnd = (text: string, index: number): number => {
 };
 
 /** GNU base64 wraps at 76 columns, PEM and OpenSSL at 64, some tools with CRLF or indentation. */
-const joinWrappedLines = (source: View): View | null => {
+const joinWrappedLines = (source: View, mapped: boolean): View | null => {
   const { text } = source;
-  const view = viewBuilder(source);
-  let joined = false;
-  for (let index = 0; index < text.length; index += 1) {
+  let view: ReturnType<typeof viewBuilder> | undefined;
+  let start = 0;
+  for (let lf = text.indexOf("\n"); lf !== -1; lf = text.indexOf("\n", lf + 1)) {
+    const index = text.charCodeAt(lf - 1) === 0x0d ? lf - 1 : lf;
+    if (!isBase64Character(text.charCodeAt(index - 1))) continue;
     const end = lineBreakEnd(text, index);
-    if (
-      end !== -1 &&
-      index > 0 &&
-      end < text.length &&
-      isBase64Character(text.charCodeAt(index - 1)) &&
-      isBase64Character(text.charCodeAt(end))
-    ) {
-      joined = true;
-      index = end - 1;
-      continue;
-    }
-    view.push(text.charCodeAt(index), index, index);
+    if (!isBase64Character(text.charCodeAt(end))) continue;
+    view ??= viewBuilder(source, mapped);
+    view.copy(start, index);
+    start = end;
   }
-  return joined ? view.done() : null;
+  return view?.done(start) ?? null;
 };
 
 const hexDigit = (code: number): number => {
@@ -177,23 +185,20 @@ const hexDigit = (code: number): number => {
   return -1;
 };
 
-const decodePercentEscapes = (source: View): View | null => {
+const decodePercentEscapes = (source: View, mapped: boolean): View | null => {
   const { text } = source;
   if (!text.includes("%")) return null;
-  const view = viewBuilder(source);
-  let decoded = false;
-  for (let index = 0; index < text.length; index += 1) {
-    const high = text.charCodeAt(index) === 0x25 ? hexDigit(text.charCodeAt(index + 1)) : -1;
+  const view = viewBuilder(source, mapped);
+  let start = 0;
+  for (let index = text.indexOf("%"); index !== -1; index = text.indexOf("%", index + 1)) {
+    const high = hexDigit(text.charCodeAt(index + 1));
     const low = high === -1 ? -1 : hexDigit(text.charCodeAt(index + 2));
-    if (low !== -1) {
-      view.push(high * 16 + low, index, index + 2);
-      decoded = true;
-      index += 2;
-      continue;
-    }
-    view.push(text.charCodeAt(index), index, index);
+    if (low === -1) continue;
+    view.copy(start, index);
+    view.push(high * 16 + low, index, index + 2);
+    start = index + 3;
   }
-  return decoded ? view.done() : null;
+  return start === 0 ? null : view.done(start);
 };
 
 const JSON_SHORT_ESCAPES: ReadonlyMap<string, number> = new Map([
@@ -218,39 +223,38 @@ const hexCodeUnit = (text: string, index: number): number => {
 };
 
 /** Decodes `\uXXXX` escapes to UTF-8, which is how the raw value appears in the latin1 view. */
-const decodeJsonEscapes = (source: View): View | null => {
+const decodeJsonEscapes = (source: View, mapped: boolean): View | null => {
   const { text } = source;
   if (!text.includes("\\")) return null;
-  const view = viewBuilder(source);
-  let decoded = false;
-  for (let index = 0; index < text.length; index += 1) {
-    if (text.charCodeAt(index) === 0x5c) {
-      const short = JSON_SHORT_ESCAPES.get(text.charAt(index + 1));
-      if (short !== undefined) {
-        view.push(short, index, index + 1);
-        decoded = true;
-        index += 1;
-        continue;
-      }
-      let codePoint = text.charAt(index + 1) === "u" ? hexCodeUnit(text, index + 2) : -1;
-      if (codePoint !== -1) {
-        let end = index + 6;
-        const low = text.startsWith("\\u", end) ? hexCodeUnit(text, end + 2) : -1;
-        if (codePoint >= 0xd800 && codePoint <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) {
-          codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
-          end += 6;
-        }
-        for (const byte of Buffer.from(String.fromCodePoint(codePoint), "utf8")) {
-          view.push(byte, index, end - 1);
-        }
-        decoded = true;
-        index = end - 1;
-        continue;
-      }
+  const view = viewBuilder(source, mapped);
+  let start = 0;
+  for (let index = text.indexOf("\\"); index !== -1; index = text.indexOf("\\", index + 1)) {
+    const short = JSON_SHORT_ESCAPES.get(text.charAt(index + 1));
+    if (short !== undefined) {
+      view.copy(start, index);
+      view.push(short, index, index + 1);
+      start = index + 2;
+      index += 1;
+      continue;
     }
-    view.push(text.charCodeAt(index), index, index);
+    let codePoint = text.charAt(index + 1) === "u" ? hexCodeUnit(text, index + 2) : -1;
+    if (codePoint !== -1) {
+      let end = index + 6;
+      const low = text.startsWith("\\u", end) ? hexCodeUnit(text, end + 2) : -1;
+      if (codePoint >= 0xd800 && codePoint <= 0xdbff && low >= 0xdc00 && low <= 0xdfff) {
+        codePoint = 0x10000 + ((codePoint - 0xd800) << 10) + (low - 0xdc00);
+        end += 6;
+      }
+      view.copy(start, index);
+      for (const byte of Buffer.from(String.fromCodePoint(codePoint), "utf8")) {
+        view.push(byte, index, end - 1);
+      }
+      start = end;
+      index = end - 1;
+      continue;
+    }
   }
-  return decoded ? view.done() : null;
+  return start === 0 ? null : view.done(start);
 };
 
 /** False when the output holds more matches than are worth replacing one by one. */
@@ -307,8 +311,81 @@ export const withheldNotice = (label: string) =>
 
 export const REPEATED_NOTICE = "[output withheld: it repeated secret values too often to redact]";
 
+const viewsOf = (original: View, mapped: boolean) => {
+  const decoded = [
+    original,
+    decodePercentEscapes(original, mapped),
+    decodeJsonEscapes(original, mapped),
+  ].filter((view) => view !== null);
+  // Wrapped base64 also arrives escaped inside JSON strings and form bodies.
+  return [
+    ...decoded,
+    ...decoded.map((view) => joinWrappedLines(view, mapped)).filter((view) => view !== null),
+  ];
+};
+
+// Wu-Manber over equal-length prefixes. Each hash keeps the smallest safe
+// shift across all prefixes. Collisions only shorten a shift or add candidates.
+const block = (text: string, end: number) =>
+  ((text.charCodeAt(end - 2) * 257 + text.charCodeAt(end - 1)) * 257 + text.charCodeAt(end)) &
+  0xffff;
+
+const makePrefilter = (patterns: ReadonlyArray<Pattern>) => {
+  const short: string[] = [];
+  const long: string[] = [];
+  let width = 64;
+  for (const { latin1 } of patterns) {
+    if (latin1.length < 8) short.push(latin1);
+    else {
+      long.push(latin1);
+      width = Math.min(width, latin1.length);
+    }
+  }
+  const shifts = new Uint8Array(65536).fill(width - 2);
+  const candidates = new Map<number, string[]>();
+  for (const word of long) {
+    for (let i = 2; i < width; i++) {
+      const hash = block(word, i);
+      const shift = width - 1 - i;
+      if (shift < shifts[hash]!) shifts[hash] = shift;
+      if (shift === 0) {
+        const bucket = candidates.get(hash) ?? [];
+        bucket.push(word.slice(0, width));
+        candidates.set(hash, bucket);
+      }
+    }
+  }
+  return ({ text }: View) => {
+    for (const word of short) if (text.includes(word)) return true;
+    if (long.length === 0) return false;
+    for (let end = width - 1; end < text.length;) {
+      const hash = block(text, end);
+      const shift = shifts[hash]!;
+      if (shift > 0) {
+        end += shift;
+        continue;
+      }
+      // Bound work even for repetitive values or many colliding prefixes.
+      const bucket = candidates.get(hash)!;
+      if (bucket.length > 8) return true;
+      for (const word of bucket) {
+        if (text.startsWith(word, end + 1 - width)) return true;
+      }
+      end++;
+    }
+    return false;
+  };
+};
+
+/** Exact mode is the differential test oracle. */
+export const makeExactRedactor = (secrets: ReadonlyArray<RedactionSecret>) =>
+  buildRedactor(secrets, false);
+
 /** Null when the values would need more than the matching budget. */
-export const makeRedactor = (secrets: ReadonlyArray<RedactionSecret>): Redactor | null => {
+export const makeRedactor = (secrets: ReadonlyArray<RedactionSecret>) =>
+  buildRedactor(secrets, true);
+
+const buildRedactor = (secrets: ReadonlyArray<RedactionSecret>, fast: boolean): Redactor | null => {
   const patterns: Array<Pattern> = [];
   const seen = new Set<string>();
   let patternBytes = 0;
@@ -329,16 +406,19 @@ export const makeRedactor = (secrets: ReadonlyArray<RedactionSecret>): Redactor 
   const lowEntropy = patterns.filter((pattern) => !pattern.selective);
   const selective = patterns.filter((pattern) => pattern.selective);
 
+  let prefilter: ReturnType<typeof makePrefilter> | undefined;
   return {
     redact: (bytes) => {
-      const output = Buffer.from(bytes).toString("latin1");
+      const buffer = Buffer.from(bytes);
+      const output = buffer.toString("latin1");
       const original = outputView(output);
-      const decoded = [decodePercentEscapes(original), decodeJsonEscapes(original)].filter(
-        (view) => view !== null,
-      );
-      // Wrapped base64 also arrives escaped inside JSON strings and form bodies.
-      const joined = [original, ...decoded].map(joinWrappedLines).filter((view) => view !== null);
-      const views = [original, ...decoded, ...joined];
+      if (fast && bytes.length >= 1024) {
+        prefilter ??= makePrefilter(patterns);
+        if (!viewsOf(original, false).some(prefilter)) {
+          return { text: buffer.toString("utf8"), redacted: false };
+        }
+      }
+      const views = viewsOf(original, true);
       // Replacing a short value in place would show where it occurs and how long it is.
       const withheld = lowEntropy.find((pattern) =>
         views.some((view) => view.text.includes(pattern.latin1)),

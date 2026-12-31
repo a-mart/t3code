@@ -15,13 +15,16 @@ import * as NodeCrypto from "node:crypto";
 import * as NodePath from "node:path";
 
 import * as ServerConfig from "../../config.ts";
+import { multiplexed } from "./dockerEngine.ts";
 import { GUEST_EXECUTOR_SOURCE, GUEST_TERMINATOR_SOURCE } from "./dockerGuest.ts";
 import * as DockerRunner from "./DockerRunner.ts";
 import {
+  awaitFakeDockerUpgrade,
   installFakeDocker,
   readDockerFrames,
   readDockerInvocations,
   readFakeDocker,
+  releaseFakeDockerUpgrade,
   writeFakeDocker,
 } from "./fakeDocker.testkit.ts";
 
@@ -73,6 +76,12 @@ const harness = Effect.fn("harness")(function* (
     Layer.provideMerge(
       Layer.mergeAll(
         Layer.succeed(DockerRunner.GuestLayoutOverride, layout),
+        Layer.succeed(DockerRunner.TestPipe, (pipe) => {
+          expect(["\\\\.\\pipe\\dockerDesktopLinuxEngine", "\\\\.\\pipe\\docker_engine"]).toContain(
+            pipe,
+          );
+          return path.join(engine, "engine.sock");
+        }),
         Layer.succeed(HostProcess.Platform, options.platform ?? "darwin"),
         Layer.succeed(HostProcess.Environment, { PATH: bin, DOCKER_CONFIG: engine }),
         Layer.succeed(HostProcess.HomeDirectory, root),
@@ -100,6 +109,43 @@ const command = (
 const text = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 
 describe("DockerRunner", () => {
+  it("accepts byte-split frames and refuses truncation, unknown streams and invalid done codes", () => {
+    const done = "t3-secure-done:nonce";
+    const frame = (type: number, text: string) => {
+      const header = Buffer.alloc(8);
+      header[0] = type;
+      header.writeUInt32BE(Buffer.byteLength(text), 4);
+      return Buffer.concat([header, Buffer.from(text)]);
+    };
+    const bytes = Buffer.concat([
+      frame(2, "error"),
+      frame(1, "🗝"),
+      frame(2, done.slice(0, 7)),
+      frame(1, "out"),
+      frame(2, done.slice(7) + ":255:7\n"),
+    ]);
+    const parser = multiplexed(done);
+    for (const byte of bytes) expect(parser.read(Buffer.of(byte))).toBe(true);
+    expect(parser.ready()).toBe(true);
+    const result = parser.finish();
+    assert(result);
+    expect(result.exitCode).toBe(255);
+    expect(text(result.stdout.bytes)).toBe("🗝out");
+    expect(text(result.stderr.bytes)).toBe("error");
+    for (const suffix of [":256:0\n", ":-1:0\n", ":0:0", ":00:0\n", ":0:0\nextra", ":0:1\n"]) {
+      const malformed = multiplexed(done);
+      malformed.read(frame(2, done + suffix));
+      expect(malformed.finish()).toBeNull();
+    }
+    expect(multiplexed(done).read(frame(3, "error"))).toBe(false);
+    for (const length of [1, 9]) {
+      const truncated = multiplexed(done);
+      truncated.read(bytes);
+      truncated.read(frame(1, "extra").subarray(0, length));
+      expect(truncated.finish()).toBeNull();
+    }
+  });
+
   it.live("reports a host without Docker, then a missing runner until it is built", () =>
     Effect.gen(function* () {
       // Windows, so the fallback folders this machine may have Docker in don't apply.
@@ -169,22 +215,132 @@ describe("DockerRunner", () => {
     const docker = yield* readFakeDocker(engine);
     const containers = Object.values(docker.containers);
     expect(containers).toHaveLength(2);
-    const args = containers[0]?.args ?? [];
-    for (const flag of [
-      "--read-only",
-      "--init",
-      "no-new-privileges=true",
-      "ALL",
-      "65532:65532",
-      `type=bind,source=${workspace},target=${workspace}`,
-    ]) {
-      expect(args).toContain(flag);
-    }
-    expect(args).not.toContain("--privileged");
+    const config = containers[0]?.config;
+    expect(config).toMatchObject({
+      Image: DockerRunner.RUNNER_IMAGE,
+      User: "65532:65532",
+      WorkingDir: workspace,
+      HostConfig: {
+        Init: true,
+        ReadonlyRootfs: true,
+        CapDrop: ["ALL"],
+        SecurityOpt: ["no-new-privileges=true"],
+        RestartPolicy: { Name: "no" },
+        PidsLimit: 256,
+        Tmpfs: {
+          "/tmp": "rw,exec,nosuid,nodev,size=1073741824,mode=1777",
+          "/run/t3-secure": "rw,noexec,nosuid,nodev,size=17825792,mode=0700,uid=65532,gid=65532",
+        },
+        Mounts: [
+          { Type: "bind", ReadOnly: true, Target: "/run/t3-secure-heartbeat" },
+          { Type: "bind", Source: workspace, Target: workspace },
+        ],
+      },
+    });
+    expect(config?.HostConfig).not.toHaveProperty("Privileged");
     const invocations = yield* readDockerInvocations(engine);
     expect(invocations.some((call) => call.join(" ").includes(TOKEN))).toBe(false);
-    expect(invocations.filter((call) => call.includes("create"))).toHaveLength(2);
+    expect(invocations.filter((call) => call.includes("/containers/create"))).toHaveLength(2);
   });
+
+  it.live(
+    "uses only exec on warm containers and recovers from stopped and missing ids without replay",
+    () =>
+      Effect.gen(function* () {
+        const { engine, layer, workspace } = yield* harness();
+        yield* writeFakeDocker(engine, { built: true });
+        yield* Effect.gen(function* () {
+          const runner = yield* DockerRunner.DockerRunner;
+          const run = runner.run(
+            command(workspace, { command: "printf out; printf err >&2; exit 42" }),
+          );
+          yield* run;
+          const before = (yield* readDockerInvocations(engine)).length;
+          const result = yield* run;
+          expect(text(result.stdout.bytes)).toBe("out");
+          expect(text(result.stderr.bytes)).toBe("err");
+          expect(result.exitCode).toBe(42);
+          const calls = yield* readDockerInvocations(engine);
+          expect(calls.slice(before).map((call) => call[1])).toEqual([
+            "/containers/id-1/exec",
+            "/exec/exec-3/start",
+          ]);
+          const [name, container] = Object.entries((yield* readFakeDocker(engine)).containers)[0]!;
+          yield* writeFakeDocker(engine, {
+            containers: { [name]: { ...container, running: false } },
+          });
+          expect((yield* run).exitCode).toBe(42);
+          expect((yield* readFakeDocker(engine)).containers[name]?.id).toBe(container.id);
+          yield* writeFakeDocker(engine, { containers: {} });
+          expect((yield* run).exitCode).toBe(42);
+          expect((yield* readFakeDocker(engine)).containers[name]?.id).not.toBe(container.id);
+          expect(yield* readDockerFrames(engine)).toHaveLength(4);
+          const after = yield* readDockerInvocations(engine);
+          expect(after.filter((call) => call[1] === "/version")).toHaveLength(3);
+          expect(after.filter((call) => call[0] === "context")).toHaveLength(1);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("confirms overflowed output and discards a malformed completion without retrying", () =>
+    Effect.gen(function* () {
+      const { engine, layer, workspace } = yield* harness();
+      yield* writeFakeDocker(engine, { built: true });
+      yield* Effect.gen(function* () {
+        const runner = yield* DockerRunner.DockerRunner;
+        const output = yield* runner.run(
+          command(workspace, {
+            command: "head -c 1100000 /dev/zero; head -c 1100000 /dev/zero >&2; exit 9",
+          }),
+        );
+        expect(output.exitCode).toBe(9);
+        for (const stream of [output.stdout, output.stderr]) {
+          expect(stream.overflow).toBe(true);
+          expect(stream.bytes.length).toBe(1024 * 1024);
+        }
+        yield* writeFakeDocker(engine, { badDone: true });
+        const error = yield* runner.run(command(workspace, { command: "true" })).pipe(Effect.flip);
+        expect(error.stage).toBe("runner");
+        expect((yield* readFakeDocker(engine)).containers).toEqual({});
+        expect(yield* readDockerFrames(engine)).toHaveLength(2);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("exits without firing the pipe fallback and consumes only one input line", () =>
+    Effect.gen(function* () {
+      const { workspace, layout } = yield* harness();
+      const frame = {
+        version: 1,
+        executionId: "b".repeat(24),
+        layout,
+        cwd: workspace,
+        command: "exit 23",
+        env: {},
+        sshFiles: {},
+        sshKeys: [],
+        done: "t3-secure-done:test",
+      };
+      // Record an expired fallback without relying on process startup speed on CI.
+      const instrument = `
+        const originalTimer = global.setTimeout;
+        global.setTimeout = (fn, ms) => originalTimer(() => {
+          if (ms === 200) process.stderr.write("expired");
+          fn();
+        }, ms);
+      `;
+      const result = NodeChildProcess.spawnSync(
+        process.execPath,
+        ["-e", instrument + GUEST_EXECUTOR_SOURCE],
+        {
+          input: JSON.stringify(frame) + "\nignored",
+          encoding: "utf8",
+        },
+      );
+      expect(result.status).toBe(23);
+      expect(result.stderr).toBe("t3-secure-done:test:23:0\n");
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
 
   it.live("destroys the containers that received a revoked value", () =>
     Effect.gen(function* () {
@@ -252,7 +408,7 @@ describe("DockerRunner", () => {
         sshKeys: [],
         sshFiles: {},
         git: null,
-        done: "t3-secure-done:test\n",
+        done: "t3-secure-done:test",
       };
       const result = yield* Effect.sync(() =>
         NodeChildProcess.spawnSync(process.execPath, ["-e", GUEST_EXECUTOR_SOURCE], {
@@ -261,6 +417,7 @@ describe("DockerRunner", () => {
         }),
       );
       expect(result.status).toBe(125);
+      expect(result.stderr).toContain("t3-secure-done:test:125:0\n");
       expect(result.stderr).toContain("t3-secure-executor:cancelled");
       expect(yield* fileSystem.exists(marker)).toBe(false);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
@@ -348,7 +505,7 @@ describe("DockerRunner", () => {
         const later = yield* runner.run(command(workspace, { command: "echo fresh" }));
         expect(text(later.stdout.bytes)).toBe("fresh\n");
         const invocations = yield* readDockerInvocations(engine);
-        expect(invocations.filter((call) => call.includes("create"))).toHaveLength(2);
+        expect(invocations.filter((call) => call.includes("/containers/create"))).toHaveLength(2);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -370,7 +527,7 @@ describe("DockerRunner", () => {
         const replaced = (yield* readFakeDocker(engine)).containers[name];
         expect(replaced?.id).not.toBe("someone-else");
         const invocations = yield* readDockerInvocations(engine);
-        expect(invocations.filter((call) => call.includes("create"))).toHaveLength(2);
+        expect(invocations.filter((call) => call.includes("/containers/create"))).toHaveLength(2);
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -393,9 +550,7 @@ describe("DockerRunner", () => {
             id: "left-by-a-crash",
             image: DockerRunner.RUNNER_IMAGE,
             labels: {},
-            mounts: [],
             running: true,
-            args: [],
           },
         },
       });
@@ -452,7 +607,11 @@ describe("DockerRunner", () => {
         // The executor's completion code isn't the command's output.
         expect(text(output.stderr.bytes)).toBe("");
         const [container] = Object.values((yield* readFakeDocker(engine)).containers);
-        expect(container?.args).toContain(`type=bind,source=${workspace},target=/workspace`);
+        expect(container?.config?.HostConfig.Mounts).toContainEqual({
+          Type: "bind",
+          Source: workspace,
+          Target: "/workspace",
+        });
       }).pipe(Effect.provide(layer));
       const [frame] = yield* readDockerFrames(engine);
       expect(frame?.cwd).toBe("/workspace");
@@ -466,9 +625,7 @@ describe("DockerRunner", () => {
       const leftover = {
         image: DockerRunner.RUNNER_IMAGE,
         labels: { "dev.t3.secure.managed": "true", "dev.t3.secure.scope": scope },
-        mounts: [],
         running: false,
-        args: [],
       };
       yield* writeFakeDocker(engine, {
         endpoint: "npipe:////./pipe/docker_engine",
@@ -482,6 +639,72 @@ describe("DockerRunner", () => {
         // Retiring waits for the startup sweep, which holds the container lock until it's done.
         yield* (yield* DockerRunner.DockerRunner).retire(() => false);
         expect(Object.keys((yield* readFakeDocker(engine)).containers)).toEqual(["unrelated"]);
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("completes exec and terminate without stream EOF on pipes that stay open", () =>
+    Effect.gen(function* () {
+      const { engine, layer, workspace } = yield* harness();
+      yield* writeFakeDocker(engine, { built: true, noCloseExec: true });
+      yield* Effect.gen(function* () {
+        const runner = yield* DockerRunner.DockerRunner;
+        const ok = yield* runner.run(command(workspace, { command: "echo no-eof-ok" }));
+        expect(ok.exitCode).toBe(0);
+        expect(ok.timedOut).toBe(false);
+        expect(text(ok.stdout.bytes)).toBe("no-eof-ok\n");
+        const timed = yield* runner.run(
+          command(workspace, {
+            command: "echo partial; sleep 30",
+            timeout: Duration.millis(400),
+          }),
+        );
+        expect(timed.timedOut).toBe(true);
+        expect(text(timed.stdout.bytes)).toBe("partial\n");
+      }).pipe(Effect.provide(layer));
+    }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live(
+    "does not deliver the secret frame if a delayed upgrade finishes after cancellation",
+    () =>
+      Effect.gen(function* () {
+        const { engine, layer, workspace } = yield* harness();
+        yield* writeFakeDocker(engine, { built: true });
+        yield* Effect.gen(function* () {
+          const runner = yield* DockerRunner.DockerRunner;
+          yield* runner.run(command(workspace, { command: "true" }));
+          yield* writeFakeDocker(engine, { holdUpgrade: true });
+          const pending = yield* runner
+            .run(
+              command(workspace, {
+                command: "echo should-never-run",
+                deliveries: { SECRET_TOKEN: TOKEN },
+                timeout: Duration.seconds(30),
+              }),
+            )
+            .pipe(Effect.forkChild({ startImmediately: true }));
+          yield* awaitFakeDockerUpgrade(engine);
+          yield* Fiber.interrupt(pending);
+          yield* releaseFakeDockerUpgrade(engine);
+          const frames = yield* readDockerFrames(engine);
+          expect(frames).toHaveLength(1);
+        }).pipe(Effect.provide(layer));
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.live("clears cached status and discards warm container when the engine goes down", () =>
+    Effect.gen(function* () {
+      const { engine, layer, workspace } = yield* harness();
+      yield* writeFakeDocker(engine, { built: true });
+      yield* Effect.gen(function* () {
+        const runner = yield* DockerRunner.DockerRunner;
+        yield* runner.run(command(workspace, { command: "true" }));
+        expect((yield* runner.status(false)).state).toBe("ready");
+        yield* writeFakeDocker(engine, { engine: false });
+        const err = yield* runner.run(command(workspace, { command: "true" })).pipe(Effect.flip);
+        expect(err.stage).toBe("runner");
+        expect((yield* runner.status(false)).state).toBe("engine_unavailable");
       }).pipe(Effect.provide(layer));
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );

@@ -158,17 +158,22 @@ async function main(frame) {
       detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
+    let stdoutBytes = 0;
     // Watched before anything waits, so no exit is missed.
+    const closed = new Promise((resolve) => child.once("close", resolve));
     const outcome = new Promise((resolve) => {
       child.once("error", () => resolve(127));
       child.once("exit", (code, signal) => resolve(code ?? 128 + (os.constants.signals[signal] ?? 0)));
+    });
+    child.stdout.on("data", (chunk) => {
+      stdoutBytes += chunk.byteLength;
     });
     child.stdout.pipe(process.stdout, { end: false });
     child.stderr.pipe(process.stderr, { end: false });
     if (child.pid === undefined) {
       await outcome;
       fail("spawn", 125);
-      return;
+      return stdoutBytes;
     }
     fs.writeFileSync(path.join(root, "pid"), String(child.pid), { mode: 0o600 });
     // A stop that came between the check above and the pid file found no process to end.
@@ -176,10 +181,13 @@ async function main(frame) {
     const exitCode = await outcome;
     // Background children would hold the pipes open, and could hold a value.
     await endGroup(child.pid);
-    await Promise.race([new Promise((resolve) => child.once("close", resolve)), delay(200)]);
+    let timer;
+    await Promise.race([closed, new Promise((resolve) => { timer = setTimeout(resolve, 200); })]);
+    clearTimeout(timer);
     child.stdout.destroy();
     child.stderr.destroy();
     process.exitCode = exitCode;
+    return stdoutBytes;
   } finally {
     if (agent && !exited(agent)) agent.kill("SIGKILL");
     fs.rmSync(root, { recursive: true, force: true });
@@ -189,15 +197,31 @@ async function main(frame) {
 
 const chunks = [];
 let size = 0;
+let started = false;
 process.stdin.on("data", (chunk) => {
+  if (started) return;
+  const newline = chunk.indexOf(10);
+  if (newline !== -1) chunk = chunk.subarray(0, newline);
   size += chunk.byteLength;
   if (size > MAX_FRAME_BYTES) {
+    started = true;
+    process.stdin.removeAllListeners("data");
+    process.stdin.off("end", runFrame);
     fail("invalid", 125);
     process.exit();
   }
   chunks.push(chunk);
+  if (newline !== -1) {
+    process.stdin.removeAllListeners("data");
+    process.stdin.off("end", runFrame);
+    process.stdin.destroy();
+    runFrame();
+  }
 });
-process.stdin.once("end", () => {
+process.stdin.once("end", runFrame);
+function runFrame() {
+  if (started) return;
+  started = true;
   let frame;
   try {
     frame = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -209,11 +233,15 @@ process.stdin.once("end", () => {
     .catch((error) => {
       const code = error && error.message;
       fail(code === "ssh-agent" || code === "ssh-key" ? code : "invalid", 125);
+      return 0;
     })
-    .then(() => {
-      if (typeof frame.done === "string") process.stderr.write(frame.done);
+    .then((stdoutBytes) => {
+      const count = typeof stdoutBytes === "number" ? stdoutBytes : 0;
+      if (typeof frame?.done === "string") {
+        process.stderr.write(frame.done + ":" + (process.exitCode ?? 0) + ":" + count + "\n");
+      }
     });
-});
+}
 `;
 
 /**
@@ -247,7 +275,7 @@ const signalGroup = (pid, signal) => {
   signalGroup(pid, "SIGTERM");
   await delay(1000);
   signalGroup(pid, "SIGKILL");
-})().catch(() => process.exit(1));
+})().then(() => process.stdout.write("stopped\n")).catch(() => process.exit(1));
 `;
 
 export const GUEST_HEARTBEAT_PATH = "/run/t3-secure-heartbeat";

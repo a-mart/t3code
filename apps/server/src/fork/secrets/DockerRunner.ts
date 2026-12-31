@@ -25,6 +25,7 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeCrypto from "node:crypto";
 
 import * as ServerConfig from "../../config.ts";
+import * as Engine from "./dockerEngine.ts";
 import { collectBounded } from "./boundedOutput.ts";
 import {
   GUEST_EXECUTOR_SOURCE,
@@ -32,12 +33,7 @@ import {
   GUEST_KEEPALIVE_SOURCE,
   GUEST_TERMINATOR_SOURCE,
 } from "./dockerGuest.ts";
-import {
-  normalizeSshPrivateKey,
-  SECURE_EXEC_MAX_STREAM_BYTES,
-  SecureExecError,
-  type SecureExecOutput,
-} from "./SecureExec.ts";
+import { normalizeSshPrivateKey, SecureExecError, type SecureExecOutput } from "./SecureExec.ts";
 
 /** Bump with any change to the Dockerfile or to what the executor expects of the image. */
 export const RUNNER_CONTRACT = "2";
@@ -57,7 +53,6 @@ const BUILD_TIMEOUT = Duration.minutes(20);
 const TERMINATE_TIMEOUT = Duration.seconds(20);
 const STATUS_TTL_MS = 5_000;
 const FORCE_KILL_AFTER = Duration.seconds(3);
-const CONTROL_OUTPUT_BYTES = 4 * 1024 * 1024;
 const EXECUTOR_FAILURE = "t3-secure-executor:";
 const EXECUTOR_DONE = "t3-secure-done:";
 // Past this many distinct values, a container's output can't be filtered for all it received.
@@ -245,6 +240,19 @@ const isLocalEngine = (endpoint: string, platform: NodeJS.Platform) =>
     ? WINDOWS_ENGINES.has(endpoint.toLowerCase())
     : /^unix:\/\/\/[^\0%?#\n]+$/.test(endpoint);
 
+/** Tests route a validated Windows named pipe to their local Unix socket. */
+export const TestPipe = Context.Reference<((pipe: string) => string) | null>(
+  "t3/fork/secrets/DockerRunner/TestPipe",
+  { defaultValue: () => null },
+);
+
+interface Mount {
+  readonly Type: "bind";
+  readonly Source: string;
+  readonly Target: string;
+  readonly ReadOnly?: boolean;
+}
+
 const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const fileSystem = yield* FileSystem.FileSystem;
@@ -254,9 +262,13 @@ const make = Effect.gen(function* () {
   const layout = (yield* GuestLayoutOverride) ?? RUNNER_LAYOUT;
   const scope = sha256(config.stateDir).slice(0, 16);
   const heartbeats = path.join(config.stateDir, "fork", "secure-runner", "heartbeats");
-  const host = yield* Ref.make<{ readonly executable: string; readonly endpoint: string } | null>(
-    null,
-  );
+  const testPipe = yield* TestPipe;
+  const resolveLock = yield* Semaphore.make(1);
+  const host = yield* Ref.make<{
+    readonly executable: string;
+    readonly endpoint: string;
+    readonly socketPath: string;
+  } | null>(null);
   const cachedStatus = yield* Ref.make<{
     readonly status: DockerStatus;
     readonly at: number;
@@ -322,7 +334,10 @@ const make = Effect.gen(function* () {
           }),
         );
         const [stdout] = yield* Effect.all(
-          [collectBounded(handle.stdout, CONTROL_OUTPUT_BYTES), Stream.runDrain(handle.stderr)],
+          [
+            collectBounded(handle.stdout, Engine.CONTROL_OUTPUT_BYTES),
+            Stream.runDrain(handle.stderr),
+          ],
           { concurrency: "unbounded" },
         );
         return { exitCode: yield* handle.exitCode, stdout: new TextDecoder().decode(stdout.bytes) };
@@ -358,42 +373,52 @@ const make = Effect.gen(function* () {
       endpoint = typeof parsed === "string" ? parsed : "";
     }
     if (!isLocalEngine(endpoint, platform)) return { executable, endpoint: null };
-    const result = { executable, endpoint };
+    const socketPath =
+      platform === "win32"
+        ? (() => {
+            const pipe = "\\\\.\\pipe\\" + endpoint.slice("npipe:////./pipe/".length);
+            return testPipe?.(pipe) ?? pipe;
+          })()
+        : endpoint.slice("unix://".length);
+    const result = { executable, endpoint, socketPath };
     yield* Ref.set(host, result);
     return result;
-  });
+  }).pipe(resolveLock.withPermits(1));
 
   const engine = Effect.fn("DockerRunner.engine")(function* (
-    args: ReadonlyArray<string>,
-    options?: { readonly stdin?: Uint8Array; readonly timeout?: Duration.Duration },
+    method: string,
+    route: string,
+    data?: unknown,
   ) {
     const pinned = yield* pinnedHost;
-    if (pinned === null || pinned.endpoint === null) return { exitCode: -1, stdout: "" };
-    return yield* docker(pinned.executable, ["--host", pinned.endpoint, ...args], options);
+    if (pinned === null || pinned.endpoint === null) return Engine.unavailable;
+    return yield* Engine.request(
+      pinned.socketPath,
+      method,
+      route,
+      data === undefined ? undefined : encodeJson(data),
+    ).pipe(
+      Effect.timeoutOption(CONTROL_TIMEOUT),
+      Effect.map(Option.getOrElse(() => Engine.unavailable)),
+    );
   });
+  const json = (response: Engine.Response) =>
+    response.status >= 200 && response.status < 300
+      ? Option.getOrUndefined(decodeJson(response.body))
+      : undefined;
 
   const probe: Effect.Effect<DockerStatus> = Effect.gen(function* () {
     const pinned = yield* pinnedHost;
     if (pinned === null) return { state: "docker_missing" };
     if (pinned.endpoint === null) return { state: "engine_unavailable" };
-    const server = yield* engine(["version", "--format", "{{json .Server}}"]);
-    const parsed = Option.getOrUndefined(decodeJson(server.stdout.trim()));
-    const serverVersion = field(parsed, "Version");
-    if (
-      server.exitCode !== 0 ||
-      field(parsed, "Os") !== "linux" ||
-      typeof serverVersion !== "string"
-    ) {
+    const server = json(yield* engine("GET", "/version"));
+    const serverVersion = field(server, "Version");
+    if (field(server, "Os") !== "linux" || typeof serverVersion !== "string") {
       return { state: "engine_unavailable" };
     }
-    const image = yield* engine([
-      "image",
-      "inspect",
-      RUNNER_IMAGE,
-      "--format",
-      `{{index .Config.Labels "${LABEL}.runner-contract"}}`,
-    ]);
-    return image.exitCode === 0 && image.stdout.trim() === RUNNER_CONTRACT
+    const image = json(yield* engine("GET", `/images/${encodeURIComponent(RUNNER_IMAGE)}/json`));
+    return field(field(field(image, "Config"), "Labels"), `${LABEL}.runner-contract`) ===
+      RUNNER_CONTRACT
       ? { state: "ready", serverVersion }
       : { state: "runner_missing", serverVersion };
   });
@@ -414,10 +439,17 @@ const make = Effect.gen(function* () {
     if (before.state === "docker_missing" || before.state === "engine_unavailable") {
       return yield* new DockerRunnerError({ reason: "engine_unavailable" });
     }
-    const built = yield* engine(["build", "--quiet", "--tag", RUNNER_IMAGE, "-"], {
-      stdin: new TextEncoder().encode(RUNNER_DOCKERFILE),
-      timeout: BUILD_TIMEOUT,
-    });
+    const pinned = yield* pinnedHost;
+    if (pinned === null || pinned.endpoint === null)
+      return yield* new DockerRunnerError({ reason: "engine_unavailable" });
+    const built = yield* docker(
+      pinned.executable,
+      ["--host", pinned.endpoint, "build", "--quiet", "--tag", RUNNER_IMAGE, "-"],
+      {
+        stdin: new TextEncoder().encode(RUNNER_DOCKERFILE),
+        timeout: BUILD_TIMEOUT,
+      },
+    );
     const after = yield* status(true);
     if (built.exitCode !== 0 || after.state !== "ready") {
       return yield* new DockerRunnerError({ reason: "build_failed" });
@@ -428,9 +460,13 @@ const make = Effect.gen(function* () {
   /** Whether the container is gone: removed now, or not there to begin with. */
   const removeContainer = Effect.fn("DockerRunner.removeContainer")(function* (name: string) {
     for (let attempt = 0; attempt < 3; attempt += 1) {
-      if ((yield* engine(["rm", "-f", "--volumes", name])).exitCode === 0) return true;
+      const result = yield* engine(
+        "DELETE",
+        `/containers/${encodeURIComponent(name)}?force=true&v=true`,
+      );
+      if (result.status === 204 || result.status === 404) return true;
     }
-    return (yield* engine(["container", "inspect", name])).exitCode !== 0;
+    return (yield* engine("GET", `/containers/${encodeURIComponent(name)}/json`)).status === 404;
   });
 
   const destroy = Effect.fn("DockerRunner.destroy")(function* (name: string) {
@@ -502,7 +538,8 @@ const make = Effect.gen(function* () {
     readonly name: string;
     readonly sessionHash: string;
     readonly workspaceHash: string;
-    readonly mounts: ReadonlyArray<string>;
+    readonly mounts: ReadonlyArray<Mount>;
+    readonly optimistic: boolean;
     readonly workdir: string;
     readonly holder: ContainerHolder;
   }) {
@@ -522,25 +559,40 @@ const make = Effect.gen(function* () {
       }
       container.holder.usesVault ||= input.holder.usesVault;
     };
-    // Settled before any heartbeat is touched: one left by a crashed T3 shares the heartbeat file,
-    // and touching it would keep that container, and the values in it, alive.
-    const inspected = yield* engine(["container", "inspect", input.name]);
-    if (inspected.exitCode === 0) {
-      const listed = Option.getOrUndefined(decodeJson(inspected.stdout));
-      const details = Array.isArray(listed) ? listed[0] : undefined;
+    if (input.optimistic && tracked && !tracked.retired && tracked.id !== null) {
+      merge(tracked);
+      return true;
+    }
+    if ((yield* status(!input.optimistic)).state !== "ready") {
+      if (tracked !== undefined) yield* destroy(input.name);
+      return false;
+    }
+    // Never refresh the heartbeat of a container left by a crashed T3.
+    const inspected = yield* engine("GET", `/containers/${encodeURIComponent(input.name)}/json`);
+    if (inspected.status !== 404) {
+      const details = json(inspected);
+      if (!details) {
+        if (tracked !== undefined) yield* destroy(input.name);
+        return false;
+      }
       const containerConfig = field(details, "Config");
       const reusable =
         field(containerConfig, "Image") === RUNNER_IMAGE &&
         Object.entries(labels).every(
           ([key, value]) => field(field(containerConfig, "Labels"), key) === value,
         );
-      const running = field(field(details, "State"), "Running") === true;
+      const stateInfo = field(details, "State");
+      const running = field(stateInfo, "Running") === true && field(stateInfo, "Paused") !== true;
       const id = field(details, "Id");
       // Only the very container this record has tracked from the start: any other, whatever its
       // labels, may hold values no record here covers.
       const known =
         tracked !== undefined && typeof id === "string" && id !== "" && id === tracked.id;
-      if (reusable && known && (running || (yield* engine(["start", id])).exitCode === 0)) {
+      const started = () =>
+        engine("POST", `/containers/${encodeURIComponent(id as string)}/start`).pipe(
+          Effect.map((res) => res.status === 204 || res.status === 304),
+        );
+      if (reusable && known && (running || (yield* started()))) {
         yield* touch(heartbeat).pipe(Effect.ignore);
         merge(tracked);
         return true;
@@ -578,44 +630,49 @@ const make = Effect.gen(function* () {
       };
       containers.set(input.name, container);
     } else {
-      yield* touch(heartbeat).pipe(Effect.ignore);
+      yield* touch(heartbeat).pipe(
+        Effect.catch(() =>
+          fileSystem
+            .makeDirectory(heartbeats, { recursive: true })
+            .pipe(Effect.andThen(fileSystem.writeFileString(heartbeat, "")), Effect.ignore),
+        ),
+      );
     }
     merge(container);
     const tmpfsOwner = `uid=${RUN_AS.split(":")[0]},gid=${RUN_AS.split(":")[1]}`;
-    const created = yield* engine([
-      "create",
-      "--name",
-      input.name,
-      ...Object.entries(labels).flatMap(([key, value]) => ["--label", `${key}=${value}`]),
-      "--user",
-      RUN_AS,
-      "--workdir",
-      input.workdir,
-      "--read-only",
-      "--restart",
-      "no",
-      "--cap-drop",
-      "ALL",
-      "--security-opt",
-      "no-new-privileges=true",
-      "--pids-limit",
-      "256",
-      "--init",
-      "--tmpfs",
-      `/run/t3-secure:rw,noexec,nosuid,nodev,size=17825792,mode=0700,${tmpfsOwner}`,
-      "--tmpfs",
-      "/tmp:rw,exec,nosuid,nodev,size=1073741824,mode=1777",
-      "--mount",
-      `type=bind,source=${heartbeat},target=${GUEST_HEARTBEAT_PATH},readonly`,
-      ...input.mounts.flatMap((mount) => ["--mount", mount]),
-      RUNNER_IMAGE,
-      "node",
-      "-e",
-      GUEST_KEEPALIVE_SOURCE,
-    ]);
-    // `docker create` prints the new container's id.
-    const id = created.stdout.trim();
-    if (created.exitCode !== 0 || id === "" || (yield* engine(["start", id])).exitCode !== 0) {
+    const created = yield* engine(
+      "POST",
+      `/containers/create?name=${encodeURIComponent(input.name)}`,
+      {
+        Image: RUNNER_IMAGE,
+        Cmd: ["node", "-e", GUEST_KEEPALIVE_SOURCE],
+        Labels: labels,
+        User: RUN_AS,
+        WorkingDir: input.workdir,
+        HostConfig: {
+          ReadonlyRootfs: true,
+          RestartPolicy: { Name: "no" },
+          CapDrop: ["ALL"],
+          SecurityOpt: ["no-new-privileges=true"],
+          PidsLimit: 256,
+          Init: true,
+          Tmpfs: {
+            "/run/t3-secure": `rw,noexec,nosuid,nodev,size=17825792,mode=0700,${tmpfsOwner}`,
+            "/tmp": "rw,exec,nosuid,nodev,size=1073741824,mode=1777",
+          },
+          Mounts: [
+            { Type: "bind", Source: heartbeat, Target: GUEST_HEARTBEAT_PATH, ReadOnly: true },
+            ...input.mounts,
+          ],
+        },
+      },
+    );
+    const id = field(json(created), "Id");
+    const startStatus =
+      typeof id === "string" && id
+        ? (yield* engine("POST", `/containers/${encodeURIComponent(id)}/start`)).status
+        : 0;
+    if (typeof id !== "string" || !id || (startStatus !== 204 && startStatus !== 304)) {
       yield* destroy(input.name);
       return false;
     }
@@ -637,21 +694,31 @@ const make = Effect.gen(function* () {
     return files;
   });
 
-  const terminate = (containerId: string, executionId: string) =>
-    engine(
-      [
-        "exec",
-        "--user",
-        RUN_AS,
-        containerId,
-        "node",
-        "-e",
-        GUEST_TERMINATOR_SOURCE,
-        layout.executions,
-        executionId,
-      ],
-      { timeout: TERMINATE_TIMEOUT },
-    );
+  const createExec = (target: string, command: string[], interactive: boolean) =>
+    engine("POST", `/containers/${encodeURIComponent(target)}/exec`, {
+      User: RUN_AS,
+      AttachStdin: interactive,
+      AttachStdout: true,
+      AttachStderr: true,
+      Tty: false,
+      Cmd: command,
+    });
+
+  const terminate = Effect.fn("DockerRunner.terminate")(
+    function* (socketPath: string, target: string, executionId: string) {
+      const created = yield* createExec(
+        target,
+        ["node", "-e", GUEST_TERMINATOR_SOURCE, layout.executions, executionId],
+        false,
+      );
+      const id = field(json(created), "Id");
+      if (typeof id !== "string" || !id) return false;
+      const result = yield* Engine.startExec(socketPath, id, { earlyStdout: "stopped\n" });
+      return result !== null && new TextDecoder().decode(result.stdout.bytes) === "stopped\n";
+    },
+    Effect.timeoutOption(TERMINATE_TIMEOUT),
+    Effect.map(Option.getOrElse(() => false)),
+  );
 
   const containerName = (sessionId: string, workspace: string) => {
     const sessionHash = sha256(sessionId);
@@ -670,9 +737,6 @@ const make = Effect.gen(function* () {
   };
 
   const run: DockerRunner["Service"]["run"] = Effect.fn("DockerRunner.run")(function* (input) {
-    if ((yield* status(false)).state !== "ready") {
-      return yield* new SecureExecError({ stage: "runner", cause: "runner not ready" });
-    }
     const workspace = yield* fileSystem
       .realPath(input.cwd)
       .pipe(Effect.mapError((cause) => new SecureExecError({ stage: "spawn", cause })));
@@ -687,12 +751,9 @@ const make = Effect.gen(function* () {
     const windows = platform === "win32";
     const workdir = windows ? "/workspace" : workspace;
     const gitTarget = linked === null ? null : windows ? "/t3-git-common" : linked.commonDirectory;
-    const mounts = [
-      `type=bind,source=${workspace},target=${workdir}`,
-      ...(linked === null || gitTarget === null
-        ? []
-        : [`type=bind,source=${linked.commonDirectory},target=${gitTarget}`]),
-    ];
+    const mounts: Mount[] = [{ Type: "bind", Source: workspace, Target: workdir }];
+    if (linked && gitTarget)
+      mounts.push({ Type: "bind", Source: linked.commonDirectory, Target: gitTarget });
     // A worktree's `.git` file names a Windows path the guest can't follow.
     const git =
       windows && linked !== null && gitTarget !== null
@@ -707,8 +768,9 @@ const make = Effect.gen(function* () {
     const { name, sessionHash, workspaceHash } = containerName(input.sessionId, workspace);
 
     // Reserved under the lock, so idle cleanup can't destroy a container a command is about to use.
+    const spec = { name, sessionHash, workspaceHash, mounts, workdir, holder: input };
     const reserve = lifecycle.withPermits(1)(
-      ensureContainer({ name, sessionHash, workspaceHash, mounts, workdir, holder: input }).pipe(
+      ensureContainer({ ...spec, optimistic: true }).pipe(
         Effect.orElseSucceed(() => false),
         Effect.map((ready) => {
           const container = ready ? containers.get(name) : undefined;
@@ -727,164 +789,146 @@ const make = Effect.gen(function* () {
             }),
           );
     // A container that loses track of a command, or of the values to filter, can't be trusted.
-    const discard = lifecycle.withPermits(1)(destroy(name));
+    // Match the captured container id so a stale execution can never destroy a replacement.
+    const discard = (container: Container, expectedId?: string) =>
+      lifecycle.withPermits(1)(
+        Effect.suspend(() =>
+          containers.get(name) === container &&
+          (expectedId === undefined || container.id === expectedId)
+            ? destroy(name)
+            : Effect.void,
+        ),
+      );
     const execute = Effect.fn("DockerRunner.execute")(function* (container: Container) {
-      const target = container.id;
+      let target = container.id;
       if (container.retired || target === null) {
+        yield* Ref.set(cachedStatus, null);
         return yield* new SecureExecError({ stage: "runner", cause: "container was replaced" });
       }
+      const pinned = yield* pinnedHost;
+      if (pinned === null || pinned.endpoint === null) {
+        yield* Ref.set(cachedStatus, null);
+        return yield* new SecureExecError({ stage: "runner", cause: "engine unavailable" });
+      }
+      const create = (id: string) => createExec(id, ["node", "-e", GUEST_EXECUTOR_SOURCE], true);
+      let created = yield* create(target);
+      // Only these exec-create responses prove no command started. Never replay a start.
+      if (created.status === 404 || created.status === 409) {
+        const ready = yield* lifecycle.withPermits(1)(
+          Effect.suspend(() =>
+            container.retired || containers.get(name) !== container
+              ? Effect.succeed(false)
+              : ensureContainer({ ...spec, optimistic: false }).pipe(
+                  Effect.orElseSucceed(() => false),
+                ),
+          ),
+        );
+        if (!ready || container.id === null) {
+          yield* Ref.set(cachedStatus, null);
+          return yield* new SecureExecError({ stage: "runner", cause: "container unavailable" });
+        }
+        target = container.id;
+        created = yield* create(target);
+      }
+      const id = field(json(created), "Id");
+      if (container.retired || typeof id !== "string" || !id) {
+        if (created.status === 0 || created.status >= 500) yield* discard(container, target);
+        yield* Ref.set(cachedStatus, null);
+        return yield* new SecureExecError({ stage: "runner", cause: "exec unavailable" });
+      }
       const executionId = NodeCrypto.randomBytes(12).toString("hex");
-      // The executor prints this only once it has cleaned up; the command can't know it.
-      const done = new TextEncoder().encode(
-        `${EXECUTOR_DONE}${NodeCrypto.randomBytes(16).toString("hex")}\n`,
-      );
+      const done = EXECUTOR_DONE + NodeCrypto.randomBytes(16).toString("hex");
       // Recorded before the command starts, so a concurrent one's output is filtered for these too.
       rememberIn(
         container,
         Object.entries(input.deliveries).map(([name, value]) => ({ name, value })),
       );
-      const frame = new TextEncoder().encode(
-        encodeJson({
-          version: 1,
-          executionId,
-          layout,
-          command: input.command,
-          cwd: workdir,
-          env: input.deliveries,
-          sshKeys: input.sshKeys.map(normalizeSshPrivateKey),
-          sshFiles: yield* sshFiles,
-          git,
-          done: new TextDecoder().decode(done),
-        }),
-      );
-      const pinned = yield* pinnedHost;
-      if (pinned === null || pinned.endpoint === null) {
-        return yield* new SecureExecError({ stage: "runner", cause: "engine unavailable" });
-      }
-      const env = yield* dockerEnvironment;
-      let settled = false;
+      const frame = encodeJson({
+        version: 1,
+        executionId,
+        layout,
+        command: input.command,
+        cwd: workdir,
+        env: input.deliveries,
+        sshKeys: input.sshKeys.map(normalizeSshPrivateKey),
+        sshFiles: yield* sshFiles,
+        git,
+        done,
+      });
+      // Install the interruption handler atomically with starting the stream.
       const output = yield* Effect.scoped(
-        Effect.gen(function* () {
-          const handle = yield* spawner
-            .spawn(
-              ChildProcess.make(
-                pinned.executable,
-                [
-                  "--host",
-                  pinned.endpoint,
-                  "exec",
-                  "-i",
-                  "--user",
-                  RUN_AS,
-                  target,
-                  "node",
-                  "-e",
-                  GUEST_EXECUTOR_SOURCE,
-                ],
-                {
-                  env,
-                  extendEnv: false,
-                  stdin: Stream.make(frame),
-                  forceKillAfter: FORCE_KILL_AFTER,
-                },
-              ),
-            )
-            .pipe(
-              Effect.mapError((cause) => new SecureExecError({ stage: "spawn", cause })),
-              Effect.catchDefect((cause) =>
-                Effect.fail(new SecureExecError({ stage: "spawn", cause })),
-              ),
+        Effect.uninterruptibleMask((restore) =>
+          Effect.gen(function* () {
+            const control: Engine.ExecControl = { aborted: false, written: false };
+            const stream = yield* restore(
+              Engine.startExec(pinned.socketPath, id, { frame, done }, control),
+            ).pipe(Effect.forkScoped);
+            const wait = Fiber.join(stream);
+            const stopAndConfirm = Effect.gen(function* () {
+              // Prevent a delayed 101 upgrade from writing the secret frame after cancellation.
+              control.aborted = true;
+              if (!control.written) {
+                yield* Fiber.interrupt(stream);
+                return null;
+              }
+              const stopped = yield* terminate(pinned.socketPath, target, executionId);
+              const ended = yield* wait.pipe(
+                Effect.timeoutOption(Duration.seconds(10)),
+                Effect.map(Option.getOrNull),
+              );
+              if (!stopped || !ended) yield* discard(container, target);
+              return ended;
+            });
+            const exit = yield* restore(wait.pipe(Effect.timeoutOption(input.timeout))).pipe(
+              Effect.onInterrupt(() => stopAndConfirm),
             );
-          // The last bytes of stderr, which hold the done code even when the output overflows.
-          let tail = new Uint8Array();
-          const watched = handle.stderr.pipe(
-            Stream.map((chunk) => {
-              const joined = new Uint8Array(tail.length + chunk.length);
-              joined.set(tail);
-              joined.set(chunk, tail.length);
-              tail = joined.slice(Math.max(0, joined.length - done.length));
-              return chunk;
-            }),
-          );
-          const confirmed = () => Buffer.from(tail).equals(Buffer.from(done));
-          const empty = { bytes: new Uint8Array(), overflow: false };
-          const stdout = yield* collectBounded(handle.stdout, SECURE_EXEC_MAX_STREAM_BYTES).pipe(
-            Effect.orElseSucceed(() => empty),
-            Effect.forkScoped,
-          );
-          const stderr = yield* collectBounded(watched, SECURE_EXEC_MAX_STREAM_BYTES).pipe(
-            Effect.orElseSucceed(() => empty),
-            Effect.forkScoped,
-          );
-          const exitCode = handle.exitCode.pipe(
-            Effect.map((code): number | null => code),
-            Effect.orElseSucceed(() => null),
-          );
-          // Stopping the `docker exec` client leaves the command running in the container, so the
-          // executor is told to stop it and must confirm; failing that, the container goes.
-          const stopAndConfirm = Effect.gen(function* () {
-            const stopped = yield* terminate(target, executionId);
-            const ended = yield* exitCode.pipe(Effect.timeoutOption(Duration.seconds(10)));
-            yield* Fiber.await(stderr).pipe(Effect.timeoutOption(Duration.seconds(2)));
-            if (stopped.exitCode !== 0 || Option.isNone(ended) || !confirmed()) yield* discard;
-          });
-          const exit = yield* exitCode.pipe(
-            Effect.timeoutOption(input.timeout),
-            Effect.onInterrupt(() => {
-              settled = true;
-              return stopAndConfirm;
-            }),
-          );
-          settled = true;
-          if (Option.isNone(exit)) yield* stopAndConfirm;
-          const out = yield* Fiber.join(stdout);
-          const err = yield* Fiber.join(stderr);
-          if (Option.isSome(exit) && !confirmed()) {
-            yield* discard;
-            return yield* new SecureExecError({ stage: "runner", cause: "lost the executor" });
-          }
-          const stderrBytes =
-            !err.overflow && Buffer.from(err.bytes).subarray(-done.length).equals(Buffer.from(done))
-              ? err.bytes.subarray(0, err.bytes.length - done.length)
-              : err.bytes;
-          const code = Option.getOrNull(exit);
-          if (code === 125) {
-            const text = new TextDecoder().decode(stderrBytes.subarray(0, 64));
-            if (text.startsWith(EXECUTOR_FAILURE)) {
-              const failure = text.slice(EXECUTOR_FAILURE.length).split("\n")[0];
-              return yield* new SecureExecError({
-                stage:
-                  failure === "ssh-key"
-                    ? "ssh_key"
-                    : failure === "ssh-agent"
-                      ? "ssh_agent"
-                      : "spawn",
-                cause: failure,
-              });
+            if (Option.isNone(exit)) {
+              const ended = yield* stopAndConfirm;
+              const empty = { bytes: new Uint8Array(), overflow: false };
+              const partial = ended ?? control.partial?.() ?? { stdout: empty, stderr: empty };
+              return {
+                stdout: partial.stdout,
+                stderr: partial.stderr,
+                exitCode: null,
+                timedOut: true,
+              } satisfies SecureExecOutput;
             }
-          }
-          return {
-            exitCode: code,
-            timedOut: Option.isNone(exit),
-            stdout: out,
-            stderr: { bytes: stderrBytes, overflow: err.overflow },
-          } satisfies SecureExecOutput;
-        }),
-      ).pipe(
-        // Stopped before the command was watched: the cancel mark keeps it from starting.
-        Effect.onInterrupt(() =>
-          settled
-            ? Effect.void
-            : terminate(target, executionId).pipe(
-                Effect.flatMap((stopped) => (stopped.exitCode === 0 ? Effect.void : discard)),
-              ),
+            const result = exit.value;
+            if (!result) {
+              yield* discard(container, target);
+              yield* Ref.set(cachedStatus, null);
+              return yield* new SecureExecError({ stage: "runner", cause: "lost the executor" });
+            }
+            const code = result.exitCode;
+            const stderrBytes = result.stderr.bytes;
+            if (code === 125) {
+              const text = new TextDecoder().decode(stderrBytes.subarray(0, 64));
+              if (text.startsWith(EXECUTOR_FAILURE)) {
+                const failure = text.slice(EXECUTOR_FAILURE.length).split("\n")[0];
+                return yield* new SecureExecError({
+                  stage:
+                    failure === "ssh-key"
+                      ? "ssh_key"
+                      : failure === "ssh-agent"
+                        ? "ssh_agent"
+                        : "spawn",
+                  cause: failure,
+                });
+              }
+            }
+            return {
+              ...result,
+              exitCode: code,
+              timedOut: false,
+            } satisfies SecureExecOutput;
+          }),
         ),
       );
       const delivered = [...container.delivered].map(([value, alias]) => ({
         name: alias,
         value,
       }));
-      if (container.delivered.size > MAX_REMEMBERED_VALUES) yield* discard;
+      if (container.delivered.size > MAX_REMEMBERED_VALUES) yield* discard(container, target);
       return { ...output, delivered } satisfies DockerRunOutput;
     });
     return yield* Effect.acquireUseRelease(
@@ -900,7 +944,7 @@ const make = Effect.gen(function* () {
             )
           : input.generates === true
             ? container.gate.withPermits(GATE_PERMITS)(
-                execute(container).pipe(Effect.ensuring(discard)),
+                execute(container).pipe(Effect.ensuring(discard(container))),
               )
             : container.gate.withPermits(1)(execute(container)),
       release,
@@ -909,21 +953,18 @@ const make = Effect.gen(function* () {
 
   // Containers left by an earlier T3 process hold nothing this one granted.
   const sweep = Effect.gen(function* () {
-    const listed = yield* engine([
-      "ps",
-      "-a",
-      "--filter",
-      `label=${LABEL}.managed=true`,
-      "--filter",
-      `label=${LABEL}.scope=${scope}`,
-      "--format",
-      "{{.Names}}",
-    ]);
-    if (listed.exitCode !== 0) return;
-    const names = listed.stdout
-      .split(/\r?\n/)
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0 && !containers.has(line));
+    const filters = encodeURIComponent(
+      encodeJson({ label: [`${LABEL}.managed=true`, `${LABEL}.scope=${scope}`] }),
+    );
+    const listed = json(yield* engine("GET", `/containers/json?all=true&filters=${filters}`));
+    if (!Array.isArray(listed)) return;
+    const names: string[] = [];
+    for (const entry of listed) {
+      const aliases = field(entry, "Names");
+      if (!Array.isArray(aliases) || typeof aliases[0] !== "string") continue;
+      const name = aliases[0].replace(/^\//, "");
+      if (name && !containers.has(name)) names.push(name);
+    }
     yield* Effect.forEach(names, removeContainer, { discard: true });
   });
 
