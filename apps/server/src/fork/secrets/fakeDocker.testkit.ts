@@ -207,7 +207,9 @@ const fakeEngine = (dir: string) => {
         if (!state.noCloseExec) socket.end();
       });
       if (!exec.AttachStdin) return child.stdin.end();
-      let skip = Number(req.headers["content-length"]);
+      // Node hands the start request's body to `req` when it arrives with the headers.
+      let skip = Number(req.headers["content-length"]) - req.readableLength;
+      req.resume();
       const chunks: Buffer[] = [];
       const receive = (chunk: Buffer) => {
         const offset = Math.min(chunk.length, skip);
