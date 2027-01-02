@@ -361,7 +361,11 @@ export function ThreadDetailsPanel(props: ThreadDetailsPanelProps) {
               />
             ) : null,
           machineLoad: visible.machineLoad ? (
-            <ThreadDetailsMachineLoad environmentId={props.environmentId} />
+            // Keyed so one machine's last sample never shows for another.
+            <ThreadDetailsMachineLoad
+              key={props.environmentId}
+              environmentId={props.environmentId}
+            />
           ) : null,
         };
         return (
